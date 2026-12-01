@@ -183,7 +183,7 @@ whole input in memory, as float32 (n × d × 4 bytes), plus about 16 bytes per r
 ```sh
 git clone --recurse-submodules https://github.com/hugr-lab/duck-emeans
 cd duck-emeans
-GEN=ninja make release      # builds DuckDB v2.0.0 from the submodule, then the extension
+GEN=ninja make release      # builds DuckDB v2.0.1 from the submodule, then the extension
 make test_release test_core test_threads
 make test_interrupt        # emeans_stream stops on con.interrupt(); needs uv
 make compare_faiss bench   # against faiss-cpu; needs uv

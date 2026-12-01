@@ -17,11 +17,11 @@ Needs CMake ≥ 3.5, a C11 and C++17 compiler, Python 3, git, and ninja (optiona
 ```sh
 git clone --recurse-submodules https://github.com/hugr-lab/duck-emeans
 cd duck-emeans
-GEN=ninja make release   # DuckDB v2.0.0 from the submodule, then build/release/extension/emeans/emeans.duckdb_extension
+GEN=ninja make release   # DuckDB v2.0.1 from the submodule, then build/release/extension/emeans/emeans.duckdb_extension
 ```
 
 The first build takes several minutes; later ones recompile only what changed. Load the result into a DuckDB
-2.0.0 started with `-unsigned`, or into the shell it built, `build/release/duckdb`.
+2.0.1 started with `-unsigned`, or into the shell it built, `build/release/duckdb`.
 
 ## Tests
 

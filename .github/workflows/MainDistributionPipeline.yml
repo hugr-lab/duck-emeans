@@ -1,5 +1,8 @@
 #
-# Build, test and (optionally) release the extension with DuckDB's distribution pipeline.
+# Build, test and (optionally) release the extension with DuckDB's distribution pipeline: for DuckDB v2.0.1, the
+# duckdb submodule and what development targets, and for v2.0.0. A C++ extension loads only into the DuckDB
+# release it was built for, so each release gets its own binaries (artifacts emeans-<version>-extension-<arch>).
+# The v2.0.0 job also feeds the demos (pages.yml), whose DuckDB-WASM is the v2.0.0 build.
 #
 name: Main Extension Distribution Pipeline
 on:
@@ -15,6 +18,15 @@ concurrency:
 jobs:
   duckdb-build:
     name: Build extension binaries
+    uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@v2.0-cyanoptera
+    with:
+      duckdb_version: v2.0.1
+      ci_tools_version: v2.0-cyanoptera
+      extension_name: emeans
+      extra_toolchains: python3
+
+  duckdb-build-v2-0-0:
+    name: Build for DuckDB v2.0.0
     uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@v2.0-cyanoptera
     with:
       duckdb_version: v2.0.0

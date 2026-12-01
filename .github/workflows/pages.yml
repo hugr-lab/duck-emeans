@@ -80,7 +80,7 @@ jobs:
           path: wasm
       - uses: actions/download-artifact@v4
         with:
-          name: emeans-v2.0.0-extension-linux_amd64
+          name: emeans-v2.0.1-extension-linux_amd64
           run-id: ${{ steps.run.outputs.id }}
           github-token: ${{ github.token }}
           path: linux
