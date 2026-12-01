@@ -23,8 +23,7 @@ P0 also runs inside every other property. No INTERNAL error, signal or stray err
 1. **`emeans_assign` breaks some exact ties by float32 rounding, not by the lower label** (intended; the docs
    overstate). Both centroids exactly 262080.01171875 from the query, label 2 returned. The kernel decides by
    float32 scores (docs/ALGORITHM.md, near-ties); website/docs/functions/assign.md says without condition "Equal
-   distances go to the lower label". Fix: the docs sentence. `repro/tie_float32.test` (passes; documents the
-   behaviour).
+   distances go to the lower label". Fixed: the docs sentence; the case is pinned in `test/sql/emeans_assign.test`.
 2. **`emeans_stream` with `nepochs := 1e6` runs ~7 minutes** (intended). One query per pass, ~0.4 ms each, linear;
    `max_execution_time`, Ctrl-C and `emeans_max_work` all stop it. Worth a docs line: the work measure (rows × k ×
    d) does not count the per-pass overhead.
@@ -33,7 +32,7 @@ P0 also runs inside every other property. No INTERNAL error, signal or stray err
    fit's time, and in the CLI `max_execution_time` does not bound it (1 s deadline, 12.8 s run). This contradicts
    "every function that fits stops when ... passes max_execution_time". Likely fix: register `emeans`,
    `emeans_spherical` and `emeans_trace` with a stability DuckDB does not fold. `repro/fold_at_plan.py` fails on
-   7a293e5. Not fixed here.
+   7a293e5. **Fixed** in the same pull request: the three functions are volatile (`test/sql/emeans_fold.test`).
 
 Test bugs found and fixed along the way are listed in NOTES.md (an expected refusal, the spherical reference's
 rounding, and three reach problems).

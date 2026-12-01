@@ -1,0 +1,36 @@
+# name: test/sql/emeans_fold.test
+# description: a fit with constant arguments runs when the query runs, not while it is planned
+# group: [emeans]
+
+require emeans
+
+# With constant arguments DuckDB would fold a call while binding or optimizing the query, and run the whole fit
+# there: EXPLAIN and PREPARE then pay for it, and max_execution_time, which DuckDB enforces only during
+# execution, does not bound it (test/ephyra/NOTES.md, finding 3). The fitting functions are volatile, so the plan
+# keeps the call and the fit runs at execution.
+
+query II
+EXPLAIN SELECT emeans([[0, 0], [10, 10]], 1)
+----
+physical_plan	<!REGEX>:.*centroids.*
+
+query II
+EXPLAIN SELECT (emeans([[0, 0], [10, 10]], 1)).labels
+----
+physical_plan	<!REGEX>:.*\[1, 1\].*
+
+query II
+EXPLAIN SELECT emeans_spherical([[1, 0], [0, 1]], 1)
+----
+physical_plan	<!REGEX>:.*centroids.*
+
+query II
+EXPLAIN SELECT emeans_trace([[0, 0], [10, 10]]::DOUBLE[][], NULL, 1, 1.0, 1, 'lloyd', NULL, NULL, NULL)
+----
+physical_plan	<!REGEX>:.*frames.*
+
+# The results are those of the same call at execution: one cluster at the mean of the two rows.
+query II
+SELECT (emeans([[0, 0], [10, 10]], 1)).centroids, (emeans([[0, 0], [10, 10]], 1)).labels
+----
+[[5.0, 5.0]]	[1, 1]

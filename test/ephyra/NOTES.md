@@ -40,7 +40,8 @@ Every expectation below has a source. A failure that contradicts none of them is
   the lower label", which this contradicts. The fix is the docs sentence (ties go to the lower label when the
   float32 scores are equal, e.g. small coordinates). The property keeps checking ties where the kernel's
   scores are exact (|coordinates| ≤ 64): 465 such ties over 1,600 cases, all to the lowest label.
-- Reproducer: `repro/tie_float32.test`.
+- Reproducer: the tie case in `test/sql/emeans_assign.test` (pins the behaviour; in the SQL suite, since it is
+  intended). Docs fixed: website/docs/functions/assign.md (Next and 0.1.0) now states the condition.
 
 ### Finding 2: `emeans_stream` with a very large `nepochs` runs for minutes (intended)
 
@@ -51,7 +52,8 @@ Every expectation below has a source. A failure that contradicts none of them is
 - Verdict: **intended.** `max_execution_time` stops it (checked: 3 s), Ctrl-C does, and `emeans_max_work`
   refuses it up front (1.2e7 units against a 1e5 limit). Worth a docs line: the work measure (rows × k × d)
   does not count the per-pass query overhead, which dominates for tiny data and many passes.
-- Masked in tests/crash.rs: the stream form uses 1e4 passes where the pool says 1e6.
+- Docs: website/docs/functions/stream.md (Next and 0.1.0) now says each pass costs ~0.4 ms and that
+  `emeans_max_work` does not count it; tests/crash.rs keeps 1e6 for the stream, which must stop at the deadline.
 
 ### Finding 3: a constant `emeans()` call runs its whole fit while the query is planned (real bug)
 
@@ -71,7 +73,14 @@ Every expectation below has a source. A failure that contradicts none of them is
 - Verdict: **real bug.** Likely fix: register `emeans`, `emeans_spherical` and `emeans_trace` with a stability
   that DuckDB does not fold (`FunctionStability::VOLATILE`, or `CONSISTENT_WITHIN_QUERY`), so they run at
   execution, where the deadline applies. `emeans_recipe` and `emeans_assign*` are cheap; folding them is fine.
-- Reproducer: `repro/fold_at_plan.py` (fails on 7a293e5 on both counts). Not fixed here.
+- Reproducer: `repro/fold_at_plan.py` (fails on 7a293e5 on both counts).
+- **Fixed:** `emeans` and `emeans_spherical` (`src/cpp/emeans_cluster.cpp`, `SetVolatile`) and `emeans_trace`
+  (`emeans_add_fit_overload`, `duckdb_scalar_function_set_volatile`) are volatile, which DuckDB never folds
+  (`BoundFunctionExpression::IsFoldable`; `CONSISTENT_WITHIN_QUERY` would still be folded). Test first:
+  `test/sql/emeans_fold.test` (EXPLAIN keeps the call) failed before, passes after; `repro/fold_at_plan.py` passes;
+  the crash property's mask is gone and seed 3, which found it, is clean (the 1e6-epoch constant fits now stop at
+  the deadline). Cost: DuckDB no longer merges two identical calls in one SELECT. The 0.1.0 docs carry it as a
+  known issue.
 
 ### Test bugs fixed
 

@@ -153,6 +153,9 @@ ScalarFunctionSet Set(const char *name, scalar_function_t fn) {
 		// NULL nepochs and seed mean the defaults, so the C code sees the NULLs.
 		f.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 		f.SetFallible();
+		// Volatile: a call with constant arguments is not folded at plan time, where the whole fit would run
+		// unbounded by max_execution_time and EXPLAIN / PREPARE would pay for it (test/sql/emeans_fold.test).
+		f.SetVolatile();
 		set.AddFunction(f);
 	}
 	return set;

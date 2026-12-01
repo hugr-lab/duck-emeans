@@ -400,7 +400,7 @@ static bool add_overload(duckdb_scalar_function_set set, duckdb_type element, du
 	    duckdb_create_logical_type(DUCKDB_TYPE_BIGINT),  duckdb_create_logical_type(DUCKDB_TYPE_VARCHAR),
 	    duckdb_create_logical_type(DUCKDB_TYPE_DOUBLE),  duckdb_create_logical_type(DUCKDB_TYPE_BIGINT),
 	    duckdb_create_logical_type(DUCKDB_TYPE_BOOLEAN)};
-	bool ok = emeans_add_overload(set, "emeans_trace", params, N_ARGS, ret, TraceFunction, emeans_bind_settings, mem);
+	bool ok = emeans_add_fit_overload(set, "emeans_trace", params, N_ARGS, ret, TraceFunction, emeans_bind_settings, mem);
 	for (int i = 0; i < N_ARGS; i++) {
 		duckdb_destroy_logical_type(&params[i]);
 	}

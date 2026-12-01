@@ -76,10 +76,6 @@ fn pick<'a>(pool: &[&'a str], i: usize) -> &'a str {
 fn sql(c: &Call) -> String {
     let [a, b, e, f] = c.picks;
     let (v, k, t, s) = (pick(VECTORS, a), pick(KS, b), pick(NEPOCHS, e), pick(SEEDS, f));
-    // Finding 3 (NOTES.md): emeans / emeans_spherical / emeans_trace on constant arguments are folded at plan time,
-    // where max_execution_time does not apply, so a 1e6-epoch fit overruns the deadline. Masked here until fixed:
-    // those forms get 1e4 epochs. emeans_stream (form 7) keeps 1e6 and still has to stop at the deadline.
-    let t = if matches!(c.form, 0 | 1 | 8) && t == "1e6" { "1e4" } else { t };
     match c.form {
         0 => format!("SELECT emeans({v}, {k}, {t}, {s})"),
         1 => format!("SELECT emeans_spherical({v}, {k}, {t}, {s})"),
