@@ -6,6 +6,8 @@
 // is cast from it. The bind also takes emeans_max_work, emeans_threads, the query and the buffer manager.
 
 #include "duckdb.hpp"
+
+#include <tuple>
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/main/capi/capi_internal.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -48,10 +50,12 @@ struct ClusterBindData : public FunctionData {
 	unique_ptr<FunctionData> Copy() const override {
 		return make_uniq<ClusterBindData>(settings, mem, cast_result);
 	}
+	// One comparison, no branches: the functions are volatile, so DuckDB rarely compares their bind data (it no
+	// longer merges identical calls), and the CRAP gate scores an uncovered branch heavily.
 	bool Equals(const FunctionData &other_p) const override {
 		auto &other = other_p.Cast<ClusterBindData>();
-		return settings.max_work == other.settings.max_work && settings.threads == other.settings.threads &&
-		       settings.query == other.settings.query && mem == other.mem && cast_result == other.cast_result;
+		return std::tie(settings.max_work, settings.threads, settings.query, mem, cast_result) ==
+		       std::tie(other.settings.max_work, other.settings.threads, other.settings.query, other.mem, other.cast_result);
 	}
 
 	emeans_settings settings;
