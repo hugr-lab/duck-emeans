@@ -86,6 +86,8 @@ argument once in bind and caches the norms, so the hot path is a plain n × k ×
     demos under /demo/, #24), `description.yml` brought up to date, and the v0.1.0 release, whose commit the
     community entry pins.
 13. Done (merged in #22): streaming e-means for data larger than memory, as separate functions (below).
+14. Later: e-means across machines with DuckDB Scales, once Scales is open source (planned for H1 2027;
+    below).
 
 ## Moving to the C++ API
 
@@ -282,6 +284,56 @@ directly (it is compared with `emeans()`, which is).
 
 Later, if wanted: an "IVF-Flat in SQL" example where `emeans_assign` gives the partition key (see
 docs/QDRANT.md for how such an index compares).
+
+## Later: e-means across machines with DuckDB Scales
+
+[DuckDB Scales](https://duckdb.org/2026/12/01/duckdb-scales) (announced 1 December 2026; technical post at
+ducklabs.com/news/2026/12/01/duckdb-scales) is an extension that runs one query on many machines. Today it exists
+only inside Amazon Athena, as a preview; the open-source release is planned for H1 2027. Nothing below can be
+tried before then.
+
+What the announcement says:
+
+- Data lives on object storage, in DuckLake or Iceberg. A coordinator splits the optimized logical plan into
+  stages; each worker gets a self-contained SQL statement over specific input files and runs it with ordinary,
+  multi-threaded DuckDB.
+- Workers never talk to each other: they hand results between stages by writing files to object storage. An
+  aggregation is pre-aggregated per worker, written out bucketed by a hash of the group key, and finalized one
+  bucket per worker in the next stage. Failed tasks are rerun (tasks are idempotent).
+- Every query also runs on one local DuckDB next to the coordinator, and the first to finish wins; a cluster query
+  costs a few hundred milliseconds of fixed overhead. TPC-H at scale factor 100,000 (100 TB): a median of 57.1 s
+  on 256 workers.
+- It says nothing about how an extension's functions run on the workers: that is the first thing to settle.
+
+What would and would not scale, as the functions are today (inference, to check):
+
+- `emeans_assign`, `emeans_assign_spherical`, `emeans_assign_point`: one row at a time, so labelling a huge table
+  against given centroids should spread over the workers as any scalar function does. This is the IVF use: fit
+  centroids on a sample, label everything.
+- `emeans(list(...))`: one fit needs all its rows on one node; nothing to gain.
+- `emeans_agg ... GROUP BY`: groups spread over workers, but the aggregate's partial state is the group's points,
+  so pre-aggregation saves nothing and every point is shuffled. Fine for many small groups, not for one large one.
+- `emeans_stream`: runs the user's query on a connection of its own, once per pass. On a Scales worker, which
+  plans a statement over given files, that connection may see nothing or not be allowed; and its passes are
+  sorts of the whole table, which Scales would shuffle each time.
+
+A distributed e-means would use the structure the step already has. For a batch, the update needs only, per
+cluster j, the count n_j and the sum s_j of the batch's rows assigned to the current centroids (the EMA update,
+docs/ALGORITHM.md). That is a mergeable partial state: each worker reads its files (or its share of a batch),
+assigns them to the broadcast centroids and writes (j, n_j, s_j, objective); the coordinator sums the parts and
+applies the update, revival and the cosine schedule. With a few hundred milliseconds per stage, a step must cover
+a lot of data: the batch law's B grows as n^0.88, so at these sizes a pass is a few large steps (or, at α = 1,
+one Lloyd iteration per stage). The closing pass is the same sums and counts over everything.
+
+To settle first, once Scales is available:
+
+1. Whether an extension's scalar and aggregate functions run on the workers, and how they are loaded there.
+2. Whether a custom aggregate can expose a partial state that Scales serializes between stages (the per-cluster
+   sums and counts above), or whether the steps have to be driven from outside as SQL, one stage per step.
+3. Whether `emeans_stream`'s nested connection is possible on a worker at all, or whether a distributed fit
+   needs its own entry point.
+4. The cost: the number of steps × the per-stage overhead, against one node streaming the same data
+   (`emeans_stream`), at sizes where both work.
 
 ## Risks
 
