@@ -18,7 +18,7 @@ for DuckDB 2.0 on Linux (x86-64 and arm64), macOS (arm64), Windows (MSVC and Min
 :::note
 
 A binary loads only into the DuckDB release it was built for, so `INSTALL` needs DuckDB 2.0. To build it
-yourself, see [Development](./development.md), and load the file into a DuckDB 2.0.0 started with
+yourself, see [Development](./development.md), and load the file into a DuckDB 2.0.1 started with
 `-unsigned`:
 
 ```sql

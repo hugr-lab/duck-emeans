@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.12"
 # dependencies = [
-#     "duckdb==2.0.0",
+#     "duckdb==2.0.1",
 #     "marimo==0.25.2",
 #     "matplotlib==3.10.7",
 #     "numpy==2.3.4",

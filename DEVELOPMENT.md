@@ -4,7 +4,7 @@
 
 - CMake ≥ 3.5, a C11 and C++17 compiler (clang or gcc; MSVC through the CI toolchain), Python 3, git,
   ninja (optional, `GEN=ninja`).
-- `duckdb` (v2.0.0) and `extension-ci-tools` are git submodules (`git submodule update --init`).
+- `duckdb` (v2.0.1) and `extension-ci-tools` are git submodules (`git submodule update --init`).
 
 ## Build
 
@@ -15,8 +15,8 @@ GEN=ninja make debug     # same, debug
 
 `make release` is the extension template's build: it compiles DuckDB with the extension linked into
 the shell and `unittest`, and writes the loadable binary. The first build takes several minutes;
-later ones only recompile what changed. The binary loads into DuckDB v2.0.0 only, including the
-Python wheel. `OVERRIDE_GIT_DESCRIBE=v2.0.0` in the Makefile stamps that version: DuckDB 2.0 does not
+later ones only recompile what changed. The binary loads into DuckDB v2.0.1 only, including the
+Python wheel. `OVERRIDE_GIT_DESCRIBE=v2.0.1` in the Makefile stamps that version: DuckDB 2.0 does not
 read it from git, and without it the binary names the submodule's commit hash.
 
 `src/cpp/emeans_extension.cpp` is the entry point. The C sources in `src/functions` include `duckdb.h`
@@ -27,7 +27,7 @@ to the C++ API"). CMakeLists.txt only builds as part of DuckDB's build.
 
 ## DuckDB version
 
-The extension is built and tested for DuckDB 2.0.0, the `duckdb` submodule. A C++ extension is tied
+The extension is built and tested for DuckDB 2.0.1, the `duckdb` submodule; CI also builds it for 2.0.0. A C++ extension is tied
 to the exact DuckDB version it was built against; a new DuckDB release means moving the submodule and
 `duckdb_version` in `.github/workflows/MainDistributionPipeline.yml`.
 

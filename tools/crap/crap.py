@@ -76,7 +76,7 @@ def sql_tests():
     cmake_dir = os.path.join(BUILD, "duckdb")
     run(["cmake", "-G", "Ninja", "-S", "duckdb", "-B", cmake_dir, "-DCMAKE_BUILD_TYPE=Release",
          f"-DDUCKDB_EXTENSION_CONFIGS={os.path.join(ROOT, 'extension_config.cmake')}", "-DEMEANS_COVERAGE=ON",
-         "-DOVERRIDE_GIT_DESCRIBE=v2.0.0", "-DENABLE_UNITTEST_CPP_TESTS=FALSE",
+         "-DOVERRIDE_GIT_DESCRIBE=v2.0.1", "-DENABLE_UNITTEST_CPP_TESTS=FALSE",
          f"-DUNITTEST_ROOT_DIRECTORY={ROOT}/", "-DCMAKE_C_COMPILER=clang",
          "-DCMAKE_CXX_COMPILER=clang++",
          "-DCMAKE_EXE_LINKER_FLAGS=-fprofile-instr-generate", "-DCMAKE_SHARED_LINKER_FLAGS=-fprofile-instr-generate"])

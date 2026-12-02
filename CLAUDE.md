@@ -6,7 +6,7 @@ Guidance for coding agents working in this repository.
 
 `emeans`: a DuckDB loadable extension for e-means clustering (Bessa et al., arXiv 2611.09501): mini-batch
 k-means with EMA centroid updates, batch size and step from fitted scaling laws, dead-cluster revival
-and a closing mean pass. For DuckDB 2.0.0, as a C++ extension built with DuckDB (the `duckdb`
+and a closing mean pass. For DuckDB 2.0.1 (CI also builds 2.0.0), as a C++ extension built with DuckDB (the `duckdb`
 submodule). The numerics and most SQL functions are C11, registered through DuckDB's C API from the C++
 entry point; what needs the C++ API is in `src/cpp` (docs/PLAN.md, "Moving to the C++ API").
 
@@ -15,7 +15,8 @@ entry point; what needs the C++ API is in `src/cpp` (docs/PLAN.md, "Moving to th
 - `src/core/` and `src/functions/` are C11. C++ goes in `src/cpp/` and follows the stages in
   docs/PLAN.md; do not add C++ elsewhere until a stage says so.
 - `src/functions/` calls DuckDB's C API through `duckdb.h` inside the host (there is no separate C API
-  build any more). Tests run on DuckDB 2.0.0 only.
+  build any more). Tests run on DuckDB 2.0.1 (the submodule); the distribution pipeline also builds and tests
+  2.0.0.
 - `src/core/` has no DuckDB dependency.
 - The reference is `faiss/contrib/e_means/base.py` and `e_means.py` (MIT), not the paper: the shipped
   scaling-law coefficients differ from the paper's Table 2. Do not copy the Python; reimplement.
@@ -85,7 +86,7 @@ Use `rtk` as a command prefix in this environment (see the user's global instruc
 
 - Include `duckdb.h`, never `duckdb_extension.h`: the latter turns every `duckdb_*` call into a lookup
   in a C API extension's function table, which this extension's C++ entry point never fills.
-- Without `OVERRIDE_GIT_DESCRIBE=v2.0.0` a DuckDB 2.0 build is stamped with the commit hash, and the
+- Without `OVERRIDE_GIT_DESCRIBE=v2.0.1` a DuckDB 2.0 build is stamped with the commit hash, and the
   binary refuses to load into the released DuckDB.
 - DuckDB 2.0 rejects `x -> ...` lambdas by default. Use `lambda x: ...` in tests and docs.
 - `generate_series` has no DOUBLE overload; build grids from `range()`.

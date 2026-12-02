@@ -1,12 +1,12 @@
 PROJ_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 
-# The C++ extension, built inside DuckDB v2.0.0 (the duckdb submodule) as the extension template does.
+# The C++ extension, built inside DuckDB v2.0.1 (the duckdb submodule) as the extension template does.
 EXT_NAME=emeans
 EXT_CONFIG=${PROJ_DIR}extension_config.cmake
 
 # DuckDB 2.0 takes its version from this, not from git; without it a build stamps the commit hash and
 # only loads into a DuckDB built from the same tree. The distribution CI sets it the same way.
-OVERRIDE_GIT_DESCRIBE ?= v2.0.0
+OVERRIDE_GIT_DESCRIBE ?= v2.0.1
 
 # Compatible with DuckDB Community Extensions CI
 # (provides: release, debug, reldebug, test_release, test_debug, wasm_*, format, clean, ...)
@@ -45,7 +45,7 @@ test_threads:
 # Validation against the reference e-means in faiss-cpu, and the benchmark (manual, not CI gating).
 # A pinned Python 3.12 environment via uv: faiss-cpu ships faiss.contrib.e_means from 1.16.0.
 REFERENCE_PYTHON := uv run --quiet --no-project --python 3.12 --with faiss-cpu==1.16.0 --with numpy==2.3.4 \
-	--with pyarrow==22.0.0 --with duckdb==2.0.0 python -I
+	--with pyarrow==22.0.0 --with duckdb==2.0.1 python -I
 compare_faiss: release
 	$(REFERENCE_PYTHON) test/python/compare_faiss.py $(EXTENSION_BINARY)
 
@@ -68,7 +68,7 @@ bench: release
 # (see docs/POSTGIS.md). Needs a PostgreSQL with PostGIS reachable at POSTGIS_DSN.
 POSTGIS_DSN ?= host=127.0.0.1 port=5432 user=postgres dbname=postgres
 compare_postgis: release
-	uv run --quiet --no-project --python 3.12 --with duckdb==2.0.0 --with numpy==2.3.4 \
+	uv run --quiet --no-project --python 3.12 --with duckdb==2.0.1 --with numpy==2.3.4 \
 		--with "psycopg[binary]==3.2.10" --with matplotlib==3.10.7 python -I bench/compare_postgis.py \
 		$(EXTENSION_BINARY) "$(POSTGIS_DSN)" docs/postgis_comparison.png
 
@@ -76,7 +76,7 @@ compare_postgis: release
 # Qdrant on 127.0.0.1:16333/16334 and the data set's Parquet files in QDRANT_DATA.
 QDRANT_DATA ?= qdrant-data
 compare_qdrant: release
-	uv run --quiet --no-project --python 3.12 --with duckdb==2.0.0 --with numpy==2.3.4 --with pyarrow==22.0.0 \
+	uv run --quiet --no-project --python 3.12 --with duckdb==2.0.1 --with numpy==2.3.4 --with pyarrow==22.0.0 \
 		--with qdrant-client==1.20.0 python -I bench/compare_qdrant.py $(EXTENSION_BINARY) \
 		"$(QDRANT_DATA)/*.parquet" build
 
