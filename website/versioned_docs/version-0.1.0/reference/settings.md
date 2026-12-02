@@ -30,6 +30,15 @@ Every function that fits stops when its query is interrupted (Ctrl-C in the CLI,
 Python) or passes `max_execution_time`, with DuckDB's own error. The fit checks once per step (and once per
 k-means++ centroid); `emeans_stream` also stops while DuckDB is still sorting a pass.
 
+:::caution Known issue in 0.1.0
+
+When every argument of `emeans()`, `emeans_spherical()` or `emeans_trace()` is a constant, DuckDB evaluates
+the call while it plans the query. The whole fit then runs during planning: `EXPLAIN` and `PREPARE` pay for
+it, and in the CLI `max_execution_time` does not stop it (Ctrl-C does). A call over a table column is not
+affected. Fixed in the next release, where these functions are volatile.
+
+:::
+
 ```sql
 SET max_execution_time = 60000;   -- milliseconds
 ```

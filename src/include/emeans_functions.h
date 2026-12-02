@@ -13,6 +13,12 @@
 bool emeans_add_overload(duckdb_scalar_function_set set, const char *name, duckdb_logical_type *params,
                          idx_t n_params, duckdb_logical_type ret, duckdb_scalar_function_t fn,
                          duckdb_scalar_function_bind_t bind, void *extra_info);
+// The same for a function that fits: volatile, so DuckDB never folds a call with constant arguments while it
+// binds or optimizes the query. A fold would run the whole fit there, where max_execution_time does not apply,
+// and EXPLAIN and PREPARE would pay for it (test/sql/emeans_fold.test).
+bool emeans_add_fit_overload(duckdb_scalar_function_set set, const char *name, duckdb_logical_type *params,
+                             idx_t n_params, duckdb_logical_type ret, duckdb_scalar_function_t fn,
+                             duckdb_scalar_function_bind_t bind, void *extra_info);
 
 // Every function and setting of the extension; false if one failed to register. mem is the database's
 // buffer manager (emeans_mem.h).

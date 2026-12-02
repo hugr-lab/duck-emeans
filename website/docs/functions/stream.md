@@ -82,6 +82,10 @@ A run stops on Ctrl-C, `con.interrupt()` or the caller's `max_execution_time`, a
 sorting a pass: a watcher interrupts the nested query. In the tests a run stops within 0.1 s. (In
 DuckDB-WASM, which has no threads, it stops between tasks.)
 
+Every pass is a query of its own, which costs about 0.4 ms on top of the clustering. `emeans_max_work` counts
+rows × k × d and not that overhead, so for a small table and a very large `nepochs` (`1e6` passes over a few rows
+take minutes) the time limit is the better bound.
+
 ## Results and speed
 
 - The start and the order of the passes come from hashes, not from `emeans()`'s generator, so the result

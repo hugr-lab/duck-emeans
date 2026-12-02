@@ -28,7 +28,8 @@ same bits on any number of threads.
 
 Every function that fits stops when its query is interrupted (Ctrl-C in the CLI, `con.interrupt()` in
 Python) or passes `max_execution_time`, with DuckDB's own error. The fit checks once per step (and once per
-k-means++ centroid); `emeans_stream` also stops while DuckDB is still sorting a pass.
+k-means++ centroid); `emeans_stream` also stops while DuckDB is still sorting a pass. The fitting functions are
+volatile, so a call with constant arguments runs when the query runs, not while DuckDB plans it.
 
 ```sql
 SET max_execution_time = 60000;   -- milliseconds

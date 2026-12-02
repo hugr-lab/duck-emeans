@@ -12,7 +12,9 @@ emeans_assign_spherical(vector, centroids)  -- STRUCT(label INTEGER, similarity 
 
 The nearest centroid of one vector, 1-based. `emeans_assign` measures the squared Euclidean distance;
 `emeans_assign_spherical` takes the largest inner product with the centroid directions (the centroids are
-normalised, the vector is not). Equal distances go to the lower label.
+normalised, the vector is not). The centroid is chosen by float32 scores, as in FAISS, and a tie between equal
+scores goes to the lower label: for small coordinates an exact tie always does. For large ones float32 rounding
+may decide an exact tie either way; the distance reported is then the exact distance to the centroid chosen.
 
 ```sql
 SELECT emeans_assign([9, 9], [[0, 0], [10, 10]]);

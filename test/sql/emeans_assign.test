@@ -12,6 +12,16 @@ SELECT emeans_assign([1, 1], [[0, 0], [10, 10]]), emeans_assign([9, 9], [[0, 0],
 ----
 {'label': 1, 'sq_distance': 2.0}	{'label': 2, 'sq_distance': 2.0}	{'label': 1, 'sq_distance': 50.0}
 
+# A tie is decided by the kernel's float32 scores, ‖c‖² − 2 x·c, with a strict < (src/core/assign.c), so it goes
+# to the lower label when those scores are equal, as for the small coordinates above. Both centroids below are
+# exactly 262080.01171875 from the query, but ‖c1‖² = 1048576.078125 is not a float32 and its score rounds: c2
+# wins, as label 2, and as label 1 with the centroids swapped (test/ephyra/NOTES.md, finding 1).
+query II
+SELECT (emeans_assign([512.0625, 0.0625, 0.1875], [[1024.0, 0.125, 0.25], [0.125, 0.0, 0.125]])).label,
+       (emeans_assign([512.0625, 0.0625, 0.1875], [[0.125, 0.0, 0.125], [1024.0, 0.125, 0.25]])).label
+----
+2	1
+
 # FLOAT lists, DOUBLE lists and FLOAT[2] arrays.
 query III
 SELECT (emeans_assign([1, 1]::FLOAT[], [[0, 0], [10, 10]]::FLOAT[][])).label,
