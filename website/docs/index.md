@@ -56,6 +56,6 @@ fast on 10,000 points and up to 8.5× faster on more. See [Performance](./perfor
 
 ## Platforms
 
-Built for DuckDB 2.0 on Linux (x86-64 and arm64), macOS (arm64), Windows (MSVC and MinGW) and
-DuckDB-WASM. On macOS the distance kernel uses Accelerate; elsewhere a portable blocked loop that the
-compiler vectorises.
+Built for DuckDB 2.0 on every platform DuckDB builds extensions for: Linux (x86-64 and arm64, glibc and
+musl), macOS (arm64 and x86-64), Windows (x86-64 with MSVC and MinGW, and arm64) and DuckDB-WASM. On macOS the
+distance kernel uses Accelerate; elsewhere a portable blocked loop that the compiler vectorises.
