@@ -13,7 +13,8 @@ LOAD emeans;
 ```
 
 The extension is one of [DuckDB's community extensions](https://duckdb.org/community_extensions/), built
-for DuckDB 2.0 on Linux (x86-64 and arm64), macOS (arm64), Windows (MSVC and MinGW) and DuckDB-WASM.
+for DuckDB 2.0 on every platform DuckDB builds extensions for: Linux (x86-64 and arm64, glibc and musl),
+macOS (arm64 and x86-64), Windows (x86-64 with MSVC and MinGW, and arm64) and DuckDB-WASM.
 
 :::note
 
