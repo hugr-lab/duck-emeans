@@ -69,9 +69,8 @@ argument once in bind and caches the norms, so the hot path is a plain n × k ×
    WASM), used only for batches with at least 4 million units of work per thread, and Accelerate's sgemm
    for the kernel on macOS. `emeans()` now beats NumpyEmeans on an M5 Pro (docs/BENCHMARK.md).
 7. GPU, as a separate build that users choose: the community extension stays CPU-only, and a second
-   build adds a GPU backend for the kernel (MLX or Metal on Apple silicon, CUDA elsewhere). e-means makes
-   many sequential steps with small batches, so per-step launch overhead matters; the reference needed
-   custom Triton and CuTe kernels for it.
+   build adds a GPU backend (Metal or MLX on Apple silicon, CUDA elsewhere). In progress: measured, and a
+   design (below); the backend itself is not started.
 8. Done: the DuckDB-WASM demo (`web/`, GitHub Pages).
 9. Done: the playground in the style of the e-means site's (Lloyd and e-means side by side with Voronoi
    cells, train and held-out test MSE over epochs, playback), in Scala.js and Laminar, on `emeans_trace`
@@ -284,6 +283,121 @@ directly (it is compared with `emeans()`, which is).
 
 Later, if wanted: an "IVF-Flat in SQL" example where `emeans_assign` gives the partition key (see
 docs/QDRANT.md for how such an index compares).
+
+## GPU (phase 7)
+
+A second, separate build with a GPU backend; the community extension stays CPU-only. e-means makes many
+sequential steps over small batches, so the per-step cost of a GPU (launch, synchronisation, transfers) decides
+whether it pays: the reference needed custom Triton and CuTe kernels for it.
+
+### What was measured (Apple M5 Pro, December 2026)
+
+`bench/gpu/profile.c` times a whole `emeans_fit` (one thread, Accelerate) and the assignment kernel alone at the
+same batch size and number of steps. The kernel is only part of a step; the rest is the exact distance of each row
+in double, the per-cluster sums and the centroid update and refresh, all on the CPU:
+
+| n × d, k | B | steps | fit | kernel | kernel's share | per step |
+|---|---:|---:|---:|---:|---:|---:|
+| 100,000 × 16, 256 | 512 | 392 | 0.07 s | 0.06 s | 86% | 0.18 ms |
+| 1,000,000 × 128, 256 | 32,768 | 62 | 1.49 s | 0.72 s | 49% | 24.0 ms |
+| 100,000 × 768, 256 | 4,096 | 50 | 0.51 s | 0.14 s | 27% | 10.3 ms |
+| 100,000 × 1536, 1024 | 4,096 | 50 | 2.14 s | 1.07 s | 50% | 42.7 ms |
+
+So a GPU kernel behind `emeans_kernel_nearest` alone gains at most about 2× (Amdahl): the backend has to run the
+whole step. That is possible because the accumulation is a matrix product too: the per-cluster sums are
+onehot(labels)ᵀ · X_batch, the counts its column sums.
+
+`bench/gpu/mlx_step.py` (MLX 0.32, data resident on the GPU, each step synchronised) times one step at the same
+shapes, (a) the kernel only, centroids up and labels back every step, and (b) the whole step on the GPU,
+nothing coming back:
+
+| B, d, k | CPU step (above) | GPU, kernel only | GPU, whole step |
+|---|---:|---:|---:|
+| 512, 16, 256 | 0.18 ms | 0.72 ms | 0.97 ms: 5× slower |
+| 32,768, 128, 256 | 24.0 ms | 1.23 ms | 2.27 ms: ~10× faster |
+| 4,096, 768, 256 | 10.3 ms | 0.84 ms | 0.56 ms: ~18× faster |
+| 4,096, 1536, 1024 | 42.7 ms | 1.78 ms | 3.03 ms: ~14× faster |
+
+With the batch gathered from all 1M × 128 rows through the pass's permutation (as the real step does) a whole
+step takes 1.81 ms; uploading the 512 MB once takes 141 ms. End to end that fit would take about
+0.14 + 62 × 0.002 ≈ 0.27 s on the GPU against 1.49 s on one CPU thread (1.23 s on 18): about 5×, more at
+larger d and k. Below roughly 1e7 units of work per step (B × k × d) a step's fixed cost of ~0.7–1 ms makes the
+GPU slower than the CPU, as at d = 16.
+
+### Design
+
+- **A step backend, not a kernel backend.** `emeans_params` gets an optional backend with: upload the rows once
+  (`emeans()`; `emeans_stream` uploads each batch), run a step (gather the batch by the permutation, assign,
+  sums and counts, EMA update, the batch objective), hand the masses and centroids to the CPU for revival every
+  5 steps and take them back, and the closing sums. The loop, the recipe, the permutations, revival and the
+  closing means stay in `src/core` (C11, no GPU dependency); the CPU path is unchanged.
+- **Choose per call, by work.** Use the GPU only above a threshold of B × k × d per step (about 1e7 here, to
+  measure per device), as the CPU already does for threads; below it, the CPU path.
+- **Results are not the CPU's bits.** The GPU sums in float32 and computes the objective in float32, so the
+  tests compare objectives and assignments within tolerance (as against FAISS), not bit equality; a fit is
+  still deterministic on one device.
+- **Apple silicon first**, through Metal (decided December 2026): Metal Performance Shaders for the two matrix
+  products and small compute kernels (gather, argmin, update) whose source is compiled at run time from a string
+  in the binary, so the extension stays one self-contained file with no dependency and needs no offline Metal
+  compiler. The backend is Objective-C++ (`.mm`) calling the system frameworks directly; that also avoids the
+  metal-cpp headers. MLX, the prototype's API, was the alternative: less code, but a large dependency and a
+  `.metallib` to find at run time.
+- **Stages**, each its own pull request: (1) a native Metal prototype of the whole step in `bench/gpu/`, checked
+  against the CPU step and timed; (2) the step-backend interface in `src/core`, tested with a CPU backend that
+  must reproduce `emeans_fit` bit for bit; (3) the Metal backend behind it in a separate build (`EMEANS_GPU`) and a
+  setting to choose it; (4) packaging and CI.
+- **CUDA** later, on Linux x86-64: cuBLAS for the products and the same two kernels. No NVIDIA GPU here, so
+  design only until there is one to test on.
+- **Distribution:** a separate artifact (for example `emeans-gpu-<duckdb>-osx_arm64`, a GitHub release asset),
+  loaded instead of the community extension; same SQL functions, same results within tolerance. The community
+  build is unchanged.
+
+### Stage 1: the native step (`bench/gpu/metal_step.mm`, `make -C bench/gpu metal`)
+
+The whole step in one command buffer over shared (unified) memory:
+
+- a gather kernel through the permutation;
+- MPS for the scores (Xb Cᵀ);
+- an argmin kernel, one simdgroup per row: lower index on a tie, and the row's exact float distance;
+- a stable counting sort of the rows by label, in three kernels and without atomics: rank within 256-row chunks,
+  a prefix sum of the counts, then a scatter;
+- a segmented-sum kernel: each cluster's rows summed in row order, then the EMA update.
+
+The same inputs give the same bits on every run, which the bench checks. The sums are B × d work. The first
+version used a one-hot product for them, B × k × d.
+
+Against the same step on the CPU in double, from the same start, three steps per shape:
+
+| B, d, k | labels agree | centroids (rel.) | step, native | step, MLX | step, native, queued |
+|---|---:|---:|---:|---:|---:|
+| 512, 16, 256 | 100% | 2e-7 | 0.26–0.47 ms | 0.67–0.81 ms | 0.04–0.06 ms |
+| 32,768, 128, 256 (gathered from 1M rows) | 100% | 1e-6 | 1.8–2.9 ms | 2.1–2.4 ms | 1.1–2.3 ms |
+| 4,096, 768, 256 | 99.97% | 0.54 in one cluster | 1.1–1.6 ms | 1.2 ms | 0.55–1.2 ms |
+| 4,096, 1536, 1024 | 100% | 7e-7 | 2.9–3.6 ms (7–8 in some runs) | 4.6 ms | 2.9–3.2 ms |
+
+- "Step" waits for each step, as `mlx_step.py`'s `mx.eval` does: the median of 100.
+- "Queued" commits a run of steps and waits once, as a fit would run a pass; the best of three runs of 100,
+  per step.
+- The ranges are separate runs on an M5 Pro, with MLX run between them.
+- The large shapes are bimodal from run to run, in both the native step and the MPS product alone. This looks
+  like the GPU's clock state. It is not the code: a stored Cᵀ, to avoid `transposeRight`, changed nothing.
+- The per-stage profile puts each stage in its own small command buffer, so it reads low clocks. It only ranks
+  the stages: at large d the MPS product leads, then argmin and the segmented sum.
+
+The labels are correct. At d = 768, 4 rows of 12,288 disagree with the CPU. They are float32 near-ties: the
+GPU's centroid is within 9e-8 relative of the nearest, at the first step. After that, that one cluster's
+centroid differs. The CPU kernel has the same property against exact arithmetic.
+
+**Stage 1 conclusion:** the native step matches MLX or beats it, with no dependency beyond the system
+frameworks. At d = 16 the queued step is 0.05 ms, so the fixed cost measured earlier was the per-step wait, not
+the GPU. A fit has to queue a pass's steps and read the objective once per pass. A faster product is left for
+later: Metal 4's tensor operations in MetalPerformancePrimitives, or a simdgroup-matrix kernel of our own.
+
+### Open
+
+1. Whether GitHub's macOS runners can run Metal compute in CI; if not, the GPU path is tested locally and CI
+   builds it only.
+2. The work threshold per device, and whether `emeans_stream` (batches uploaded every step) gains at all.
 
 ## Later: e-means across machines with DuckDB Scales
 
