@@ -352,6 +352,31 @@ GPU slower than the CPU, as at d = 16.
   loaded instead of the community extension; same SQL functions, same results within tolerance. The community
   build is unchanged.
 
+### Stage 1: the native step (`bench/gpu/metal_step.mm`, `make -C bench/gpu metal`)
+
+The whole step in one command buffer over shared (unified) memory: a gather kernel through the permutation, MPS
+for the scores (Xb Cᵀ), an argmin kernel (lower index on a tie, and the row's exact float distance), a one-hot
+kernel, MPS for the sums (OHᵀ Xb; the batch carries a column of 1s, so the same product gives the counts) and an
+update kernel. Against the same step on the CPU in double, from the same start, three steps per shape:
+
+| B, d, k | labels agree | centroids (rel.) | step, native | step, MLX |
+|---|---:|---:|---:|---:|
+| 512, 16, 256 | 100% | 2e-7 | 0.80 ms | 0.97 ms |
+| 32,768, 128, 256 (gathered from 1M rows) | 100% | 4e-7 | 3.06 ms | 1.81 ms |
+| 4,096, 768, 256 | 99.97% | 0.54 in one cluster | 2.68 ms | 0.56 ms |
+| 4,096, 1536, 1024 | 100% | 7e-7 | 6.14 ms | 3.03 ms |
+
+Correct: the 4 rows of 12,288 that disagree at d = 768 are float32 near-ties (the GPU's centroid within 9e-8
+relative of the nearest, at the first step), after which that cluster's centroid differs; the CPU kernel has the
+same property against exact arithmetic. Not yet as fast as MLX: GPU time per stage at 4,096 × 1536 × 1024 is
+1.8 ms for each MPS product, 0.6 ms argmin, 0.8 ms update; the legacy `MPSMatrixMultiplication` is the gap
+(MLX's own matrix kernels are faster on this GPU), and the sums spend a dense B × k × d product on a one-hot
+matrix with one 1 per row.
+
+Next in stage 1: a faster product (Metal 4's tensor operations in MetalPerformancePrimitives, or MPSGraph, or a
+simdgroup-matrix kernel of our own), and a segmented sum in place of the one-hot product (B × d work instead of
+B × k × d, kept deterministic: rows ordered by cluster without atomics). Then stage 2.
+
 ### Open
 
 1. Whether GitHub's macOS runners can run Metal compute in CI; if not, the GPU path is tested locally and CI
