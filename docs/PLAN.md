@@ -354,28 +354,44 @@ GPU slower than the CPU, as at d = 16.
 
 ### Stage 1: the native step (`bench/gpu/metal_step.mm`, `make -C bench/gpu metal`)
 
-The whole step in one command buffer over shared (unified) memory: a gather kernel through the permutation, MPS
-for the scores (Xb Cᵀ), an argmin kernel (lower index on a tie, and the row's exact float distance), a one-hot
-kernel, MPS for the sums (OHᵀ Xb; the batch carries a column of 1s, so the same product gives the counts) and an
-update kernel. Against the same step on the CPU in double, from the same start, three steps per shape:
+The whole step in one command buffer over shared (unified) memory:
 
-| B, d, k | labels agree | centroids (rel.) | step, native | step, MLX |
-|---|---:|---:|---:|---:|
-| 512, 16, 256 | 100% | 2e-7 | 0.80 ms | 0.97 ms |
-| 32,768, 128, 256 (gathered from 1M rows) | 100% | 4e-7 | 3.06 ms | 1.81 ms |
-| 4,096, 768, 256 | 99.97% | 0.54 in one cluster | 2.68 ms | 0.56 ms |
-| 4,096, 1536, 1024 | 100% | 7e-7 | 6.14 ms | 3.03 ms |
+- a gather kernel through the permutation;
+- MPS for the scores (Xb Cᵀ);
+- an argmin kernel, one simdgroup per row: lower index on a tie, and the row's exact float distance;
+- a stable counting sort of the rows by label, in three kernels and without atomics: rank within 256-row chunks,
+  a prefix sum of the counts, then a scatter;
+- a segmented-sum kernel: each cluster's rows summed in row order, then the EMA update.
 
-Correct: the 4 rows of 12,288 that disagree at d = 768 are float32 near-ties (the GPU's centroid within 9e-8
-relative of the nearest, at the first step), after which that cluster's centroid differs; the CPU kernel has the
-same property against exact arithmetic. Not yet as fast as MLX: GPU time per stage at 4,096 × 1536 × 1024 is
-1.8 ms for each MPS product, 0.6 ms argmin, 0.8 ms update; the legacy `MPSMatrixMultiplication` is the gap
-(MLX's own matrix kernels are faster on this GPU), and the sums spend a dense B × k × d product on a one-hot
-matrix with one 1 per row.
+The same inputs give the same bits on every run, which the bench checks. The sums are B × d work. The first
+version used a one-hot product for them, B × k × d.
 
-Next in stage 1: a faster product (Metal 4's tensor operations in MetalPerformancePrimitives, or MPSGraph, or a
-simdgroup-matrix kernel of our own), and a segmented sum in place of the one-hot product (B × d work instead of
-B × k × d, kept deterministic: rows ordered by cluster without atomics). Then stage 2.
+Against the same step on the CPU in double, from the same start, three steps per shape:
+
+| B, d, k | labels agree | centroids (rel.) | step, native | step, MLX | step, native, queued |
+|---|---:|---:|---:|---:|---:|
+| 512, 16, 256 | 100% | 2e-7 | 0.26–0.47 ms | 0.67–0.81 ms | 0.04–0.06 ms |
+| 32,768, 128, 256 (gathered from 1M rows) | 100% | 1e-6 | 1.8–2.9 ms | 2.1–2.4 ms | 1.1–2.3 ms |
+| 4,096, 768, 256 | 99.97% | 0.54 in one cluster | 1.1–1.6 ms | 1.2 ms | 0.55–1.2 ms |
+| 4,096, 1536, 1024 | 100% | 7e-7 | 2.9–3.6 ms (7–8 in some runs) | 4.6 ms | 2.9–3.2 ms |
+
+- "Step" waits for each step, as `mlx_step.py`'s `mx.eval` does: the median of 100.
+- "Queued" commits a run of steps and waits once, as a fit would run a pass; the best of three runs of 100,
+  per step.
+- The ranges are separate runs on an M5 Pro, with MLX run between them.
+- The large shapes are bimodal from run to run, in both the native step and the MPS product alone. This looks
+  like the GPU's clock state. It is not the code: a stored Cᵀ, to avoid `transposeRight`, changed nothing.
+- The per-stage profile puts each stage in its own small command buffer, so it reads low clocks. It only ranks
+  the stages: at large d the MPS product leads, then argmin and the segmented sum.
+
+The labels are correct. At d = 768, 4 rows of 12,288 disagree with the CPU. They are float32 near-ties: the
+GPU's centroid is within 9e-8 relative of the nearest, at the first step. After that, that one cluster's
+centroid differs. The CPU kernel has the same property against exact arithmetic.
+
+**Stage 1 conclusion:** the native step matches MLX or beats it, with no dependency beyond the system
+frameworks. At d = 16 the queued step is 0.05 ms, so the fixed cost measured earlier was the per-step wait, not
+the GPU. A fit has to queue a pass's steps and read the objective once per pass. A faster product is left for
+later: Metal 4's tensor operations in MetalPerformancePrimitives, or a simdgroup-matrix kernel of our own.
 
 ### Open
 
