@@ -336,10 +336,16 @@ GPU slower than the CPU, as at d = 16.
 - **Results are not the CPU's bits.** The GPU sums in float32 and computes the objective in float32, so the
   tests compare objectives and assignments within tolerance (as against FAISS), not bit equality; a fit is
   still deterministic on one device.
-- **Apple silicon first**: this machine has it and the numbers above are from it. Two ways in: the MLX C++
-  library (the prototype's API; a dependency, and a `.metallib` that must be found at run time) or Metal through
-  metal-cpp with Metal Performance Shaders for the products and two small compute kernels (argmin, one-hot sums)
-  compiled into the binary (no dependency, a self-contained extension; more code). To decide.
+- **Apple silicon first**, through Metal (decided December 2026): Metal Performance Shaders for the two matrix
+  products and small compute kernels (gather, argmin, update) whose source is compiled at run time from a string
+  in the binary, so the extension stays one self-contained file with no dependency and needs no offline Metal
+  compiler. The backend is Objective-C++ (`.mm`) calling the system frameworks directly; that also avoids the
+  metal-cpp headers. MLX, the prototype's API, was the alternative: less code, but a large dependency and a
+  `.metallib` to find at run time.
+- **Stages**, each its own pull request: (1) a native Metal prototype of the whole step in `bench/gpu/`, checked
+  against the CPU step and timed; (2) the step-backend interface in `src/core`, tested with a CPU backend that
+  must reproduce `emeans_fit` bit for bit; (3) the Metal backend behind it in a separate build (`EMEANS_GPU`) and a
+  setting to choose it; (4) packaging and CI.
 - **CUDA** later, on Linux x86-64: cuBLAS for the products and the same two kernels. No NVIDIA GPU here, so
   design only until there is one to test on.
 - **Distribution:** a separate artifact (for example `emeans-gpu-<duckdb>-osx_arm64`, a GitHub release asset),
@@ -348,10 +354,9 @@ GPU slower than the CPU, as at d = 16.
 
 ### Open
 
-1. Metal (metal-cpp + MPS) or MLX C++ for the Apple backend.
-2. Whether GitHub's macOS runners can run Metal compute in CI; if not, the GPU path is tested locally and CI
+1. Whether GitHub's macOS runners can run Metal compute in CI; if not, the GPU path is tested locally and CI
    builds it only.
-3. The work threshold per device, and whether `emeans_stream` (batches uploaded every step) gains at all.
+2. The work threshold per device, and whether `emeans_stream` (batches uploaded every step) gains at all.
 
 ## Later: e-means across machines with DuckDB Scales
 
