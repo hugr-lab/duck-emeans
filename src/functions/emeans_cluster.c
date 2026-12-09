@@ -18,9 +18,11 @@
 
 #include "emeans.h"
 #include "emeans_functions.h"
+#include "emeans_gpu.h"
 #include "emeans_query.h"
 #include "vec_io.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +30,7 @@
 #define MAX_WORK_SETTING "emeans_max_work"
 #define MAX_WORK_DEFAULT 0.0
 #define THREADS_SETTING "emeans_threads"
+#define GPU_SETTING "emeans_gpu"
 #define N_FIELDS 6
 
 enum { ROW_OK = 0, ROW_NULL = 1, ROW_ERROR = 2 };
@@ -58,7 +61,10 @@ bool emeans_register_settings(duckdb_connection connection, emeans_mem *mem) {
 	                       "A running call also stops when the query is interrupted.") &&
 	       register_option(connection, THREADS_SETTING, DUCKDB_TYPE_BIGINT, duckdb_create_int64(0),
 	                       "Threads one emeans() call may use to assign a large batch; 0 = the threads setting. "
-	                       "The result does not depend on it.");
+	                       "The result does not depend on it.") &&
+	       register_option(connection, GPU_SETTING, DUCKDB_TYPE_VARCHAR, duckdb_create_varchar("off"),
+	                       "Where emeans(), emeans_spherical() and emeans_stream() run their steps: 'off' (the CPU), "
+	                       "'on' (the GPU, in a build with one) or 'auto' (the GPU for large steps).");
 }
 
 static void *copy_settings(void *data) {
@@ -85,9 +91,44 @@ static int thread_count(duckdb_client_context context) {
 	return threads < 1 ? 1 : (threads > 64 ? 64 : (int)threads);
 }
 
+// Whether text is word, ignoring ASCII case (strcasecmp is not in MSVC).
+static bool is_word(const char *text, const char *word) {
+	for (; *text && tolower((unsigned char)*text) == *word; text++, word++) {
+	}
+	return *text == '\0' && *word == '\0';
+}
+
+// emeans_gpu as EMEANS_GPU_*, case-insensitive; off when it is not set or there is no context.
+static int gpu_mode(duckdb_client_context context) {
+	duckdb_config_option_scope scope;
+	duckdb_value value = context ? duckdb_client_context_get_config_option(context, GPU_SETTING, &scope) : NULL;
+	char *text = value ? duckdb_get_varchar(value) : NULL;
+	int mode = !text || is_word(text, "off") ? EMEANS_GPU_OFF
+	           : is_word(text, "on")         ? EMEANS_GPU_ON
+	           : is_word(text, "auto")       ? EMEANS_GPU_AUTO
+	                                         : EMEANS_GPU_BAD;
+	duckdb_free(text);
+	duckdb_destroy_value(&value);
+	return mode;
+}
+
+int emeans_settings_gpu(const emeans_settings *s, emeans_params *p, char *err) {
+	if (s->gpu == EMEANS_GPU_BAD) {
+		return emeans_error(err, "emeans_gpu must be 'off', 'on' or 'auto'");
+	}
+	p->backend = s->gpu == EMEANS_GPU_OFF ? NULL : emeans_gpu_backend();
+	p->backend_min_work = s->gpu == EMEANS_GPU_AUTO ? EMEANS_GPU_MIN_WORK : 0;
+	if (s->gpu == EMEANS_GPU_ON && !p->backend) {
+		return emeans_error(err, "emeans_gpu = 'on', but there is no GPU backend: this build has none (it is built "
+		                         "with EMEANS_GPU=ON on macOS), or the machine has no GPU");
+	}
+	return 0;
+}
+
 void emeans_settings_read(duckdb_client_context context, emeans_settings *s) {
 	s->max_work = setting_double(context, MAX_WORK_SETTING, MAX_WORK_DEFAULT);
 	s->threads = thread_count(context);
+	s->gpu = gpu_mode(context);
 	s->query = emeans_query_context(context);
 }
 
@@ -132,6 +173,9 @@ static int read_params(duckdb_data_chunk input, idx_t row, const cluster_mode *m
 	p->spherical = mode->spherical;
 	p->allocator = emeans_mem_allocator(mode->mem);
 	emeans_query_attach(p, mode->settings.query);
+	if (emeans_settings_gpu(&mode->settings, p, err)) {
+		return 1;
+	}
 	if (arg_present(input, 2, row)) {
 		p->nepochs = ((const double *)arg_data(input, 2))[row];
 	}

@@ -37,6 +37,9 @@ jobs:
           submodules: recursive
       - uses: astral-sh/setup-uv@v6
       - uses: seanmiddleditch/gha-setup-ninja@v6
+      # The Metal backend against the CPU; it skips when the runner has no Metal device, and then the CRAP gate
+      # leaves src/gpu/emeans_metal.mm out (tools/crap/crap.py).
+      - run: make test_gpu
       - run: make crap
 
   compare_faiss:
