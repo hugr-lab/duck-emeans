@@ -454,6 +454,10 @@ emeans_params Params(ClientContext &context, const StreamBindData &data, const f
 	p.threads = data.settings.threads;
 	p.allocator = emeans_mem_allocator(reinterpret_cast<emeans_mem *>(&BufferManager::GetBufferManager(context)));
 	emeans_query_attach(&p, &context);
+	char err[EMEANS_ERR_LEN];
+	if (emeans_settings_gpu(&data.settings, &p, err)) {
+		throw InvalidInputException("%s: %s", data.name, err);
+	}
 	return p;
 }
 

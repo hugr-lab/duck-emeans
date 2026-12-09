@@ -1,0 +1,58 @@
+# name: test/sql/emeans_gpu.test
+# description: the emeans_gpu setting, as every build has it: off by default, 'auto' leaves small steps on the CPU
+# group: [emeans]
+
+require emeans
+
+query I
+SELECT current_setting('emeans_gpu')
+----
+off
+
+# Two unit squares: each centroid is the mean of its square's four corners, (0.5, 0.5) and (10.5, 10.5).
+query I
+SELECT list_sort((emeans([[0, 0], [0, 1], [1, 0], [1, 1], [10, 10], [10, 11], [11, 10], [11, 11]], 2)).centroids)
+----
+[[0.5, 0.5], [10.5, 10.5]]
+
+# 'auto' runs a step on the GPU only from B x k x d = 1e7 up; here it is at most 8 x 2 x 2 = 32, so the CPU runs
+# it, in a build with a GPU or without one, and the result is the same.
+statement ok
+SET emeans_gpu = 'auto'
+
+query I
+SELECT list_sort((emeans([[0, 0], [0, 1], [1, 0], [1, 1], [10, 10], [10, 11], [11, 10], [11, 11]], 2)).centroids)
+----
+[[0.5, 0.5], [10.5, 10.5]]
+
+statement ok
+CREATE TABLE points AS SELECT [(i % 2) * 10 + (i % 5) * 0.1, (i % 3) * 0.1]::FLOAT[2] AS v FROM range(1000) t(i)
+
+# Rows with i even have x in {0, 0.2, 0.4, 0.1, 0.3}, mean 0.2; odd rows 10 + the same, mean 10.2: 500 each.
+query II
+SELECT round(centroid[1], 4), n FROM emeans_stream('SELECT v FROM points', 2) ORDER BY centroid[1]
+----
+0.2	500
+10.2	500
+
+# The value is case-insensitive.
+statement ok
+SET emeans_gpu = 'OFF'
+
+query I
+SELECT list_sort((emeans([[0, 0], [10, 10]], 2)).labels)
+----
+[1, 2]
+
+statement ok
+SET emeans_gpu = 'sometimes'
+
+statement error
+SELECT emeans([[0, 0], [10, 10]], 2)
+----
+emeans_gpu must be 'off', 'on' or 'auto'
+
+statement error
+SELECT * FROM emeans_stream('SELECT v FROM points', 2)
+----
+emeans_gpu must be 'off', 'on' or 'auto'

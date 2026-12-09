@@ -41,6 +41,18 @@ set(EXTENSION_SOURCES
         src/cpp/emeans_window.cpp
 )
 
+# The GPU step backend (src/include/emeans_gpu.h; docs/PLAN.md, phase 7): Metal on macOS with -DEMEANS_GPU=ON
+# (`EMEANS_GPU=ON make release`), a stub that has none everywhere else. The community build has none.
+option(EMEANS_GPU "Build the Metal step backend (macOS only)" OFF)
+if(EMEANS_GPU AND APPLE AND NOT DUCKDB_WASM_EXTENSION)
+    enable_language(OBJCXX)
+    list(APPEND EXTENSION_SOURCES src/gpu/emeans_metal.mm)
+    set_source_files_properties(src/gpu/emeans_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    set(EMEANS_HAS_METAL ON)
+else()
+    list(APPEND EXTENSION_SOURCES src/gpu/emeans_gpu_none.c)
+endif()
+
 build_static_extension(${EXTENSION_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${EXTENSION_NAME} " " ${EXTENSION_SOURCES})
 
@@ -60,6 +72,9 @@ foreach(_target ${EXTENSION_NAME}_extension ${EXTENSION_NAME}_loadable_extension
     if(APPLE AND NOT DUCKDB_WASM_EXTENSION)
         target_compile_definitions(${_target} PRIVATE EMEANS_USE_ACCELERATE)
         target_link_libraries(${_target} "-framework Accelerate")
+    endif()
+    if(EMEANS_HAS_METAL)
+        target_link_libraries(${_target} "-framework Foundation" "-framework Metal" "-framework MetalPerformanceShaders")
     endif()
     # tools/crap/crap.py instruments only this extension's code, not DuckDB.
     if(EMEANS_COVERAGE)

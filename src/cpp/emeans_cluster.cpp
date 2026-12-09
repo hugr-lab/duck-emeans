@@ -54,8 +54,9 @@ struct ClusterBindData : public FunctionData {
 	// longer merges identical calls), and the CRAP gate scores an uncovered branch heavily.
 	bool Equals(const FunctionData &other_p) const override {
 		auto &other = other_p.Cast<ClusterBindData>();
-		return std::tie(settings.max_work, settings.threads, settings.query, mem, cast_result) ==
-		       std::tie(other.settings.max_work, other.settings.threads, other.settings.query, other.mem, other.cast_result);
+		return std::tie(settings.max_work, settings.threads, settings.gpu, settings.query, mem, cast_result) ==
+		       std::tie(other.settings.max_work, other.settings.threads, other.settings.gpu, other.settings.query,
+		                other.mem, other.cast_result);
 	}
 
 	emeans_settings settings;

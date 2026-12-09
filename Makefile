@@ -8,11 +8,16 @@ EXT_CONFIG=${PROJ_DIR}extension_config.cmake
 # only loads into a DuckDB built from the same tree. The distribution CI sets it the same way.
 OVERRIDE_GIT_DESCRIBE ?= v2.0.1
 
+# EMEANS_GPU=ON make release: the build with the Metal step backend (macOS; docs/PLAN.md, phase 7). Always passed,
+# so a later plain `make release` turns it off again in the same build directory.
+EMEANS_GPU ?= OFF
+EXT_FLAGS += -DEMEANS_GPU=$(EMEANS_GPU)
+
 # Compatible with DuckDB Community Extensions CI
 # (provides: release, debug, reldebug, test_release, test_debug, wasm_*, format, clean, ...)
 include extension-ci-tools/makefiles/duckdb_extension.Makefile
 
-.PHONY: test_core test_threads test_interrupt notebook crap compare_faiss bench compare_postgis compare_qdrant help
+.PHONY: test_gpu test_core test_threads test_interrupt notebook crap compare_faiss bench compare_postgis compare_qdrant help
 
 EXTENSION_BINARY := build/release/extension/$(EXT_NAME)/$(EXT_NAME).duckdb_extension
 
@@ -41,6 +46,16 @@ test_threads:
 	$(CC) -std=c11 -g -O1 -fsanitize=thread -fno-omit-frame-pointer -Wall -Wextra -pthread \
 		-Isrc/include test/c/test_threads.c $(CORE_SOURCES) $(CORE_FLAGS) -lm -o $(THREADS_TEST_BIN)
 	TSAN_OPTIONS=halt_on_error=1 $(THREADS_TEST_BIN)
+
+# The Metal backend (src/gpu/emeans_metal.mm) against the CPU, within tolerance (macOS; skips without a GPU).
+GPU_FLAGS := -framework Foundation -framework Metal -framework MetalPerformanceShaders -lc++
+GPU_TEST_BIN := build/test_gpu
+test_gpu:
+	@mkdir -p build
+	clang++ -std=c++17 -O1 -g -fobjc-arc -Wall -Wextra -Isrc/include -c src/gpu/emeans_metal.mm -o build/emeans_metal.o
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -pthread -Isrc/include test/gpu/test_gpu.c $(CORE_SOURCES) build/emeans_metal.o \
+		$(CORE_FLAGS) $(GPU_FLAGS) -lm -o $(GPU_TEST_BIN)
+	$(GPU_TEST_BIN)
 
 # Validation against the reference e-means in faiss-cpu, and the benchmark (manual, not CI gating).
 # A pinned Python 3.12 environment via uv: faiss-cpu ships faiss.contrib.e_means from 1.16.0.

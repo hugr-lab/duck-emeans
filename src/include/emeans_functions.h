@@ -3,6 +3,7 @@
 // SQL surface: registration of every function set, and the helpers they share.
 
 #include "duckdb.h"
+#include "emeans.h"
 #include "emeans_mem.h"
 
 #include <stdbool.h>
@@ -31,11 +32,17 @@ bool emeans_register_settings(duckdb_connection connection, emeans_mem *mem);
 typedef struct {
 	double max_work;
 	int threads;
+	int gpu;     // emeans_gpu: EMEANS_GPU_OFF, _ON, _AUTO, or _BAD for a value that is none of them
 	void *query; // emeans_query.h, for interrupts
 } emeans_settings;
+enum { EMEANS_GPU_OFF = 0, EMEANS_GPU_ON = 1, EMEANS_GPU_AUTO = 2, EMEANS_GPU_BAD = 3 };
 void emeans_bind_settings(duckdb_bind_info info);
 // The same from a client context, for binds on the C++ side.
 void emeans_settings_read(duckdb_client_context context, emeans_settings *s);
+// emeans_gpu into p: 'on' the GPU backend for every step, 'auto' for steps of at least EMEANS_GPU_MIN_WORK
+// (emeans_gpu.h) when there is a GPU, 'off' none. Returns 0, or 1 with a message in err ('on' in a build or on a
+// machine without a GPU, or a value that is not one of the three).
+int emeans_settings_gpu(const emeans_settings *s, emeans_params *p, char *err);
 bool emeans_register_recipe(duckdb_connection connection, emeans_mem *mem);
 // emeans() (spherical = 0) and emeans_spherical() over a chunk of their arguments, x as LIST(LIST(FLOAT or
 // DOUBLE)); the result's centroids are LIST(LIST(FLOAT)). Returns 0, or 1 with a message in err.
