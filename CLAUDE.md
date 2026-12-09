@@ -67,6 +67,10 @@ Use `rtk` as a command prefix in this environment (see the user's global instruc
   once per pass on a `Connection` of their own (one read transaction, the caller's default schema), ordered by
   `hash(v, seed, pass)`, and feed the core's stepper (`emeans_stream_begin` etc. in `emeans.h`, which runs
   `emeans_fit`'s step on a B x d row buffer). A pass query must not have a LIMIT: a top-N does not spill.
+- `emeans_backend` (`emeans.h`): every batch step of a fit or stream goes through one; `params.backend` NULL means
+  `emeans_cpu_backend()`, the code in `emeans.c`. A GPU backend may queue steps, so the core reads centroids,
+  masses, labels and objectives only after the backend's `sync`; `test_backend_*` in `test/c/test_core.c` checks
+  that with a backend that defers every step.
 - `docs/PLAN.md`: the phased plan; `docs/ALGORITHM.md`: the formulas.
 - `website/`: the documentation site (Docusaurus, as the mssql extension's), published by `pages.yml` at the
   root of https://hugr-lab.github.io/duck-emeans/ with the demos under `/demo/`. `cd website && npm ci &&
