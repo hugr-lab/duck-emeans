@@ -393,6 +393,44 @@ frameworks. At d = 16 the queued step is 0.05 ms, so the fixed cost measured ear
 the GPU. A fit has to queue a pass's steps and read the objective once per pass. A faster product is left for
 later: Metal 4's tensor operations in MetalPerformancePrimitives, or a simdgroup-matrix kernel of our own.
 
+### Stage 2: the step-backend interface (`emeans_backend` in `src/include/emeans.h`)
+
+The core keeps the loop:
+
+- the recipe and step schedule;
+- the passes and their permutations;
+- revival, frames and interrupts;
+- the closing means.
+
+A backend does each batch through `step`: it assigns the rows, adds their distances to the objective, and
+moves the centroids and masses. `emeans_params.backend` picks one; NULL means `emeans_cpu_backend()`, the
+existing code.
+
+The rule a GPU backend needs: a step may be queued, and the core touches the shared state only after a
+`sync`. The shared state is the centroids, masses, closing-pass labels and sums, and each step's objective,
+which is added to the pass total in step order. The core syncs at four points:
+
+- before a revival reads the masses (every 5 steps, when revival is on);
+- before a frame;
+- at the end of a stream's pass;
+- before the closing means.
+
+After a revival it calls `changed(j)` for each centroid it moved. A stream's rows live in a buffer that the next
+batch overwrites, so `x_stable = 0` tells the backend to read them during `step`. A backend's error stops the fit
+with its code and message.
+
+Tests (`make test_core`):
+
+- **A deferred backend:** it queues every step and replays the queue through the built-in backend at `sync`,
+  as a GPU queue would. It reproduces `emeans_fit` bit for bit: centroids, labels, objectives, splits and every
+  frame, for Euclidean, spherical, 4 threads, and revival.
+- **Streams:** a stream through that backend matches too.
+- **Missing syncs:** dropping the sync before revival, or the one before a frame, fails those tests.
+- **Failures:** a failing `begin` or `step` returns its error, and `end` runs exactly once after a successful
+  `begin`.
+- **No change to results:** `emeans_fit` gives the same bits as before the refactor (a digest over four shapes,
+  spherical and 4 threads included).
+
 ### Open
 
 1. Whether GitHub's macOS runners can run Metal compute in CI; if not, the GPU path is tested locally and CI

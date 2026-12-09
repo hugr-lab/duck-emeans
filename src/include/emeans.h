@@ -40,6 +40,45 @@ typedef struct {
 	void *ctx;
 } emeans_allocator;
 
+// Where a fit's batch steps run (docs/PLAN.md, phase 7). The core keeps the loop: the recipe and step schedule,
+// the passes and their permutations, revival, frames, interrupts and the closing means. A backend does each
+// batch: assign every row to its nearest centroid (spherical: the largest inner product with the centroid's
+// direction), add the rows' distances to the objective (spherical: 2 - 2 x.u), and move the centroids and masses
+// by the EMA. The built-in backend (emeans_cpu_backend) runs a step at once; a GPU backend may queue steps and
+// finish them at sync. So the core reads and writes centroids, mass, labels and the closing sums only after a sync.
+typedef struct {
+	const float *x;      // the rows; a stream's is its batch buffer, overwritten after each step
+	int64_t n, d, k;
+	int spherical;
+	int x_stable;        // x keeps its contents for the whole fit; when 0 a step must read its rows before returning
+	float *centroids;    // k x d, and
+	double *mass;        // k: current after a sync. Between a sync and the next step the core may change
+	                     // centroid j and its mass (a revival), and then calls changed(j)
+	int32_t *labels;     // n or NULL: each row's cluster in the closing pass, by row index, current after a sync
+	double *pass_sum;    // k x d and
+	int64_t *pass_count; // k: the closing pass's sums and counts per cluster, added to by its steps, current after a sync
+	void *core;          // the built-in backend's handle; other backends ignore it
+} emeans_backend_state;
+
+typedef struct {
+	// Starts a fit over state (which lives until end); sets *handle. Returns EMEANS_OK or an EMEANS_* code with
+	// a message in err (EMEANS_ERR_LEN bytes).
+	int (*begin)(void *ctx, const emeans_backend_state *state, void **handle, char *err);
+	// One batch: rows[0..count) of x, read during the call. Adds the batch objective (its rows' distances summed
+	// in row order) to *obj by the next sync; steps add in the order they were made. closing: the closing pass.
+	int (*step)(void *handle, const int64_t *rows, int64_t count, double alpha, int closing, double *obj, char *err);
+	// Finishes every step made so far.
+	int (*sync)(void *handle, char *err);
+	// The core changed centroid j and its mass, after a sync and before the next step.
+	void (*changed)(void *handle, int64_t j);
+	// The fit is over (after a final sync, or on an error); releases what begin took. Not called when begin failed.
+	void (*end)(void *handle);
+	void *ctx;
+} emeans_backend;
+
+// The built-in backend: the blocked kernel (assign.h) on params.threads threads, sums in double.
+const emeans_backend *emeans_cpu_backend(void);
+
 typedef struct {
 	double nepochs;          // passes over the data, fractional allowed (default 5)
 	uint32_t seed;           // initial centroids, pass permutations and donor sampling (default 1234)
@@ -66,6 +105,7 @@ typedef struct {
 	// emeans_parallel_for.
 	void (*parallel)(void *ctx, emeans_task_fn fn, void *arg, int parts);
 	void *parallel_ctx;
+	const emeans_backend *backend; // NULL (default): emeans_cpu_backend()
 } emeans_params;
 
 void emeans_default_params(emeans_params *p);
