@@ -17,7 +17,7 @@ EXT_FLAGS += -DEMEANS_GPU=$(EMEANS_GPU)
 # (provides: release, debug, reldebug, test_release, test_debug, wasm_*, format, clean, ...)
 include extension-ci-tools/makefiles/duckdb_extension.Makefile
 
-.PHONY: test_gpu test_core test_threads test_interrupt notebook crap compare_faiss bench compare_postgis compare_qdrant help
+.PHONY: test_gpu test_gpu_sql gpu_smoke test_core test_threads test_interrupt notebook crap compare_faiss bench compare_postgis compare_qdrant help
 
 EXTENSION_BINARY := build/release/extension/$(EXT_NAME)/$(EXT_NAME).duckdb_extension
 
@@ -56,6 +56,16 @@ test_gpu:
 	$(CC) -std=c11 -O1 -g -Wall -Wextra -pthread -Isrc/include test/gpu/test_gpu.c $(CORE_SOURCES) build/emeans_metal.o \
 		$(CORE_FLAGS) $(GPU_FLAGS) -lm -o $(GPU_TEST_BIN)
 	$(GPU_TEST_BIN)
+
+# The SQL tests that need the GPU (test/sql/emeans_gpu_on.test: require-env EMEANS_TEST_GPU), with every other
+# SQL test, against the GPU build: EMEANS_GPU=ON make release first.
+test_gpu_sql:
+	EMEANS_TEST_GPU=1 $(MAKE) test_release
+
+# The GPU build's binary in the released DuckDB 2.0.1 (pip): it loads and SET emeans_gpu = 'on' works.
+GPU_BINARY ?= $(EXTENSION_BINARY)
+gpu_smoke:
+	uv run --quiet --no-project --python 3.12 --with duckdb==2.0.1 python -I test/python/gpu_smoke.py $(GPU_BINARY)
 
 # Validation against the reference e-means in faiss-cpu, and the benchmark (manual, not CI gating).
 # A pinned Python 3.12 environment via uv: faiss-cpu ships faiss.contrib.e_means from 1.16.0.

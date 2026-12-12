@@ -37,6 +37,8 @@ make crap                           # CRAP < 10 for every C and C++ function; CI
 make compare_faiss                  # against faiss-cpu NumpyEmeans (uv, pinned Python 3.12 env); CI too
 make bench                          # timings for docs/BENCHMARK.md; manual
 make test_gpu                       # the Metal backend against the CPU (macOS; skips without a GPU); CI too
+make test_gpu_sql                   # the SQL tests with the GPU-only ones (require-env EMEANS_TEST_GPU); GPU build
+make gpu_smoke                      # the GPU build's binary in the released DuckDB 2.0.1 (pip, via uv)
 EMEANS_GPU=ON GEN=ninja make release  # the build with the Metal backend (SET emeans_gpu); a plain build turns it off
 ```
 
@@ -78,6 +80,8 @@ Use `rtk` as a command prefix in this environment (see the user's global instruc
   builds link `emeans_gpu_none.c`. The SQL setting `emeans_gpu` ('off', 'on', 'auto') picks it for `emeans()`,
   `emeans_spherical()` and `emeans_stream`. Its kernels are a string compiled at run time; `bench/gpu/` has the
   prototype and timings. Results agree with the CPU within float32 tolerance, not bit for bit (`test/gpu/test_gpu.c`).
+  `.github/workflows/gpu.yml` builds and tests it on macOS arm64 for DuckDB v2.0.1 and attaches
+  `emeans-gpu-v2.0.1-osx_arm64.duckdb_extension.gz` to a published release; `website/docs/gpu.md` is the install page.
 - `docs/PLAN.md`: the phased plan; `docs/ALGORITHM.md`: the formulas.
 - `website/`: the documentation site (Docusaurus, as the mssql extension's), published by `pages.yml` at the
   root of https://hugr-lab.github.io/duck-emeans/ with the demos under `/demo/`. `cd website && npm ci &&

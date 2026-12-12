@@ -20,8 +20,8 @@ SET emeans_max_work = 1e12;   -- fail up front instead of starting a fit that bi
 
 ## GPU
 
-A build of the extension with the Metal backend (macOS on Apple silicon; see
-[Development](../development.md)) can run each step of a fit on the GPU. The community extension is built
+A build of the extension with the Metal backend (macOS on Apple silicon; see [GPU build](../gpu.md)) can run
+each step of a fit on the GPU. The community extension is built
 without it, so there `'on'` fails and `'auto'` always uses the CPU.
 
 ```sql
