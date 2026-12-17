@@ -1031,6 +1031,220 @@ static void test_stream_interrupted(void) {
 	CHECK(c.calls == 2, "%d asks", c.calls);
 }
 
+//===--------------------------------------------------------------------===//
+// Step backends
+//===--------------------------------------------------------------------===//
+
+// A backend that queues every step and runs the queue, through the built-in backend, only at sync: what a GPU
+// backend does. If the core read the centroids, masses, labels, closing sums or objective before a sync, its
+// result would differ from emeans_fit's. When x is not stable (a stream's buffer) a step runs at once, as the
+// contract says it must read its rows before returning.
+typedef struct {
+	const int64_t *rows; // a copy: the core reuses its permutation
+	int64_t count;
+	double alpha;
+	int closing;
+	double *obj;
+} queued_step;
+
+typedef struct {
+	void *inner;
+	int x_stable;
+	queued_step queue[4096];
+	int64_t queued;
+	int64_t syncs, ends, early_changes; // early: changed() with steps still queued
+	int64_t fail_at_step;               // > 0: the n-th step fails (test_backend_failure)
+	int64_t steps;
+	int fail_begin;
+} deferred;
+
+static const emeans_backend *cpu(void) {
+	return emeans_cpu_backend();
+}
+
+static int deferred_begin(void *ctx, const emeans_backend_state *state, void **handle, char *err) {
+	deferred *q = ctx;
+	if (q->fail_begin) {
+		snprintf(err, EMEANS_ERR_LEN, "no device");
+		return EMEANS_INVALID;
+	}
+	q->x_stable = state->x_stable;
+	*handle = q;
+	return cpu()->begin(NULL, state, &q->inner, err);
+}
+
+static int deferred_step(void *handle, const int64_t *rows, int64_t count, double alpha, int closing, double *obj,
+                         char *err) {
+	deferred *q = handle;
+	if (++q->steps == q->fail_at_step) {
+		snprintf(err, EMEANS_ERR_LEN, "device lost");
+		return EMEANS_OOM;
+	}
+	if (!q->x_stable) {
+		return cpu()->step(q->inner, rows, count, alpha, closing, obj, err);
+	}
+	int64_t *copy = malloc((size_t)count * sizeof(int64_t));
+	memcpy(copy, rows, (size_t)count * sizeof(int64_t));
+	q->queue[q->queued++] = (queued_step) {copy, count, alpha, closing, obj};
+	return EMEANS_OK;
+}
+
+static int deferred_sync(void *handle, char *err) {
+	deferred *q = handle;
+	int rc = EMEANS_OK;
+	for (int64_t i = 0; i < q->queued; i++) {
+		queued_step *st = &q->queue[i];
+		rc = rc ? rc : cpu()->step(q->inner, st->rows, st->count, st->alpha, st->closing, st->obj, err);
+		free((void *)st->rows);
+	}
+	q->queued = 0;
+	q->syncs++;
+	return rc ? rc : cpu()->sync(q->inner, err);
+}
+
+static void deferred_changed(void *handle, int64_t j) {
+	deferred *q = handle;
+	q->early_changes += q->queued > 0;
+	cpu()->changed(q->inner, j);
+}
+
+static void deferred_end(void *handle) {
+	deferred *q = handle;
+	for (int64_t i = 0; i < q->queued; i++) {
+		free((void *)q->queue[i].rows);
+	}
+	q->queued = 0;
+	q->ends++;
+	cpu()->end(q->inner);
+}
+
+static emeans_backend deferred_backend(deferred *q) {
+	memset(q, 0, sizeof(*q));
+	return (emeans_backend) {deferred_begin, deferred_step, deferred_sync, deferred_changed, deferred_end, q};
+}
+
+// Frames as a checksum of their centroids, to compare two runs' frames.
+typedef struct {
+	int count;
+	double sums[64];
+} frame_sums;
+
+static void sum_frame(void *ctx, const emeans_frame *f) {
+	frame_sums *log = ctx;
+	double s = 0;
+	for (int i = 0; i < 12; i++) {
+		s += f->centroids[i] * (double)(i + 1);
+	}
+	log->sums[log->count++] = s;
+}
+
+// The same fit with the built-in backend and with the deferred one: the same bits.
+static void check_deferred_matches(const float *x, int64_t n, int64_t d, int64_t k, emeans_params *p,
+                                   const char *what) {
+	static fit_result a, b;
+	frame_sums fa = {0}, fb = {0};
+	deferred q;
+	emeans_backend be = deferred_backend(&q);
+	p->on_frame = sum_frame;
+	p->frame_ctx = &fa;
+	p->backend = NULL;
+	CHECK(fit(x, n, d, k, p, &a) == EMEANS_OK, "%s: %s", what, a.err);
+	p->frame_ctx = &fb;
+	p->backend = &be;
+	CHECK(fit(x, n, d, k, p, &b) == EMEANS_OK, "%s: %s", what, b.err);
+	int64_t passes = a.out.recipe.n_passes;
+	CHECK(memcmp(a.centroids, b.centroids, sizeof(float) * (size_t)(k * d)) == 0, "%s: centroids", what);
+	CHECK(memcmp(a.labels, b.labels, sizeof(int32_t) * (size_t)n) == 0, "%s: labels", what);
+	CHECK(memcmp(a.obj, b.obj, sizeof(double) * (size_t)passes) == 0, "%s: objectives", what);
+	CHECK(a.out.n_splits == b.out.n_splits, "%s: splits %lld, %lld", what, (long long)a.out.n_splits,
+	      (long long)b.out.n_splits);
+	CHECK(fa.count == fb.count && memcmp(fa.sums, fb.sums, sizeof(double) * (size_t)fa.count) == 0, "%s: frames",
+	      what);
+	CHECK(q.ends == 1 && q.queued == 0 && q.early_changes == 0, "%s: %lld ends, %lld early changes", what,
+	      (long long)q.ends, (long long)q.early_changes);
+	CHECK(q.syncs < a.out.recipe.total_steps, "%s: %lld syncs for %lld steps: steps were queued", what,
+	      (long long)q.syncs, (long long)a.out.recipe.total_steps);
+	p->on_frame = NULL;
+	p->backend = NULL;
+}
+
+static void test_backend_deferred_matches_fit(void) {
+	enum { N = 300, D = 4, K = 3 };
+	float x[N * D];
+	make_blobs(x, N, D);
+	emeans_params p;
+	emeans_default_params(&p);
+	p.nepochs = 2.5;
+	p.batch_size = 16;
+	p.frame_every = 7;
+	check_deferred_matches(x, N, D, K, &p, "blobs");
+	p.spherical = 1;
+	check_deferred_matches(x, N, D, K, &p, "spherical");
+	p.spherical = 0;
+	p.threads = 4;
+	check_deferred_matches(x, N, D, K, &p, "4 threads");
+	// Revival every 5 steps: the core must sync before it reads the masses, and say which centroids it moved.
+	float dead[60], init[12];
+	make_dead_start(dead, init);
+	emeans_default_params(&p);
+	p.init = init;
+	p.nepochs = 3;
+	check_deferred_matches(dead, 20, 3, 4, &p, "revival");
+	CHECK(p.unused_threshold < 0, "revival on by default above d = 2");
+}
+
+// A stream hands each step its batch buffer, so the deferred backend runs steps at once; still the same bits.
+static void test_backend_stream(void) {
+	enum { N = 300, D = 4, K = 3 };
+	float x[N * D];
+	make_blobs(x, N, D);
+	emeans_params p;
+	emeans_default_params(&p);
+	p.nepochs = 2.5;
+	p.batch_size = 16;
+	p.init = x + 10 * D;
+	static fit_result f;
+	static stream_result s;
+	deferred q;
+	emeans_backend be = deferred_backend(&q);
+	CHECK(fit(x, N, D, K, &p, &f) == EMEANS_OK, "%s", f.err);
+	p.backend = &be;
+	CHECK(stream_fit(x, N, D, K, &p, 7, &s) == EMEANS_OK, "%s", s.err);
+	CHECK(memcmp(f.centroids, s.centroids, sizeof(float) * K * D) == 0, "centroids");
+	CHECK(f.obj[0] == s.obj[0] && f.obj[1] == s.obj[1] && f.obj[2] == s.obj[2], "objectives");
+	CHECK(q.ends == 1 && !q.x_stable, "%lld ends", (long long)q.ends);
+}
+
+// A failing backend: the fit or stream returns its code and message, and end is called once (not at all when
+// begin failed).
+static void test_backend_failure(void) {
+	enum { N = 30, D = 4, K = 3 };
+	float x[N * D];
+	make_blobs(x, N, D);
+	emeans_params p;
+	emeans_default_params(&p);
+	p.batch_size = 4;
+	fit_result r;
+	deferred q;
+	emeans_backend be = deferred_backend(&q);
+	p.backend = &be;
+	q.fail_at_step = 3;
+	CHECK(fit(x, N, D, K, &p, &r) == EMEANS_OOM && strstr(r.err, "device lost"), "step: %s", r.err);
+	CHECK(q.steps == 3 && q.ends == 1 && q.queued == 0, "stops at the failure: %lld steps", (long long)q.steps);
+	be = deferred_backend(&q);
+	q.fail_begin = 1;
+	CHECK(fit(x, N, D, K, &p, &r) == EMEANS_INVALID && strstr(r.err, "no device"), "begin: %s", r.err);
+	CHECK(q.ends == 0, "no end without a begin");
+	static stream_result s;
+	p.init = x;
+	CHECK(stream_fit(x, N, D, K, &p, 7, &s) == EMEANS_INVALID && strstr(s.err, "no device"), "stream begin: %s",
+	      s.err);
+	be = deferred_backend(&q);
+	q.fail_at_step = 2;
+	CHECK(stream_fit(x, N, D, K, &p, 7, &s) == EMEANS_OOM && strstr(s.err, "device lost"), "stream: %s", s.err);
+	CHECK(q.ends == 1, "stream: %lld ends", (long long)q.ends);
+}
+
 int main(void) {
 	test_round_pow2();
 	test_passes();
@@ -1065,6 +1279,9 @@ int main(void) {
 	test_stream_errors();
 	test_stream_out_of_memory();
 	test_stream_interrupted();
+	test_backend_deferred_matches_fit();
+	test_backend_stream();
+	test_backend_failure();
 	if (failures) {
 		fprintf(stderr, "%d checks failed\n", failures);
 		return 1;

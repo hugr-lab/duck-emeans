@@ -64,13 +64,28 @@ typedef struct {
 	int64_t n_touched;
 	int64_t step;
 	int stopped; // the caller's interrupted() said so
+	const emeans_backend *be;
+	void *bh;   // the backend's handle
+	int failed; // the backend's EMEANS_* code, with its message in err
+	char *err;
 } run_state;
 
-// Whether to stop: once the caller's callback has said so, without asking it again.
+// Whether to stop: once the backend has failed, or the caller's callback has said so, without asking it again.
 static int stopping(run_state *s) {
 	const emeans_params *p = s->params;
 	s->stopped = s->stopped || (p->interrupted && p->interrupted(p->interrupt_ctx));
-	return s->stopped;
+	return s->stopped || s->failed;
+}
+
+// Keeps the first failure of a backend call.
+static void backend_rc(run_state *s, int rc) {
+	s->failed = s->failed ? s->failed : rc;
+}
+
+static void backend_sync(run_state *s) {
+	if (!s->failed) {
+		backend_rc(s, s->be->sync(s->bh, s->err));
+	}
 }
 
 void emeans_default_params(emeans_params *p) {
@@ -94,6 +109,7 @@ void emeans_default_params(emeans_params *p) {
 	p->interrupt_ctx = NULL;
 	p->parallel = NULL;
 	p->parallel_ctx = NULL;
+	p->backend = NULL;
 }
 
 //===--------------------------------------------------------------------===//
@@ -345,6 +361,56 @@ static void update(run_state *s, double alpha) {
 }
 
 //===--------------------------------------------------------------------===//
+// The built-in backend: its handle is the run state
+//===--------------------------------------------------------------------===//
+
+static int cpu_begin(void *ctx, const emeans_backend_state *state, void **handle, char *err) {
+	(void)ctx, (void)err;
+	*handle = state->core;
+	return EMEANS_OK;
+}
+
+static int cpu_step(void *handle, const int64_t *rows, int64_t count, double alpha, int closing, double *obj,
+                    char *err) {
+	(void)err;
+	run_state *s = handle;
+	assign_batch(s, rows, count);
+	*obj += accumulate(s, rows, count);
+	if (closing) {
+		record_closing(s, rows, count);
+	}
+	update(s, alpha);
+	return EMEANS_OK;
+}
+
+static int cpu_sync(void *handle, char *err) {
+	(void)handle, (void)err;
+	return EMEANS_OK;
+}
+
+static void cpu_changed(void *handle, int64_t j) {
+	refresh(handle, j);
+}
+
+static void cpu_end(void *handle) {
+	(void)handle;
+}
+
+static const emeans_backend cpu_backend = {cpu_begin, cpu_step, cpu_sync, cpu_changed, cpu_end, NULL};
+
+const emeans_backend *emeans_cpu_backend(void) {
+	return &cpu_backend;
+}
+
+static int backend_begin(run_state *s) {
+	emeans_backend_state st = {s->x,          s->n,           s->d,         s->k,
+	                           s->spherical,  s->row_floats == 0, s->out->centroids, s->ws.mass,
+	                           s->out->labels, s->ws.pass_sum, s->ws.pass_count, s};
+	s->be = s->params->backend ? s->params->backend : &cpu_backend;
+	return s->be->begin(s->be->ctx, &st, &s->bh, s->err);
+}
+
+//===--------------------------------------------------------------------===//
 // Revival: a cluster whose mass fell below tau times the mean mass takes half of a live one
 //===--------------------------------------------------------------------===//
 
@@ -409,13 +475,17 @@ static void split(run_state *s, int64_t src, int64_t dst, int64_t pair) {
 	if (cs[0] == ct[0]) {
 		ct[0] = nextafterf(ct[0], INFINITY);
 	}
-	refresh(s, src);
-	refresh(s, dst);
+	s->be->changed(s->bh, src);
+	s->be->changed(s->bh, dst);
 }
 
 static void revive(run_state *s) {
 	double tau = s->recipe.unused_threshold;
 	if (!(tau > 0)) {
+		return;
+	}
+	backend_sync(s);
+	if (s->failed) {
 		return;
 	}
 	double thresh = tau * total_mass(s->ws.mass, s->k) / (double)s->k;
@@ -437,7 +507,8 @@ static void revive(run_state *s) {
 
 static void emit_frame(run_state *s, int final) {
 	const emeans_params *p = s->params;
-	if (p->on_frame) {
+	backend_sync(s);
+	if (p->on_frame && !s->failed) {
 		emeans_frame f = {(double)s->rows_done / (double)s->n, s->step, s->out->centroids, final};
 		p->on_frame(p->frame_ctx, &f);
 	}
@@ -448,13 +519,9 @@ static double step_alpha(const run_state *s) {
 	                                : emeans_scheduled_alpha(s->recipe.alpha0, s->step, s->recipe.total_steps);
 }
 
-static double run_batch(run_state *s, const int64_t *rows, int64_t count, int closing) {
-	assign_batch(s, rows, count);
-	double obj = accumulate(s, rows, count);
-	if (closing) {
-		record_closing(s, rows, count);
-	}
-	update(s, step_alpha(s));
+// One step through the backend; its objective is added to *obj by the next sync.
+static void run_batch(run_state *s, const int64_t *rows, int64_t count, int closing, double *obj) {
+	backend_rc(s, s->be->step(s->bh, rows, count, step_alpha(s), closing, obj, s->err));
 	if ((s->step + 1) % REVIVE_EVERY == 0) {
 		revive(s);
 	}
@@ -463,7 +530,6 @@ static double run_batch(run_state *s, const int64_t *rows, int64_t count, int cl
 	if (s->params->frame_every > 0 && s->step % s->params->frame_every == 0) {
 		emit_frame(s, 0);
 	}
-	return obj;
 }
 
 static void run_pass(run_state *s, int64_t pass, int64_t rows, int closing) {
@@ -471,11 +537,10 @@ static void run_pass(run_state *s, int64_t pass, int64_t rows, int closing) {
 	emeans_rng_seed(&rng, emeans_epoch_seed(s->seed, pass), PASS_STREAM);
 	emeans_shuffle_prefix(&rng, s->ws.perm, s->n, rows);
 	int64_t b = s->recipe.batch_size;
-	double obj = 0;
+	s->out->obj[pass] = 0;
 	for (int64_t start = 0; start < rows && !stopping(s); start += b) {
-		obj += run_batch(s, s->ws.perm + start, rows - start < b ? rows - start : b, closing);
+		run_batch(s, s->ws.perm + start, rows - start < b ? rows - start : b, closing, &s->out->obj[pass]);
 	}
-	s->out->obj[pass] = obj;
 }
 
 //===--------------------------------------------------------------------===//
@@ -576,18 +641,39 @@ static void close_centroids(run_state *s) {
 	}
 }
 
-static void run(run_state *s, const emeans_params *p) {
-	init_centroids(s, p);
-	init_state(s);
+static void run_passes(run_state *s, const emeans_params *p) {
 	emit_frame(s, 0);
 	int64_t passes = s->recipe.n_passes;
 	for (int64_t pass = 0; pass < passes && !stopping(s); pass++) {
 		run_pass(s, pass, emeans_pass_rows(s->n, p->nepochs, pass), pass == passes - 1);
 	}
-	if (!s->stopped) {
+	backend_sync(s);
+	if (!s->stopped && !s->failed) {
 		close_centroids(s);
 		emit_frame(s, 1);
 	}
+}
+
+static void run(run_state *s, const emeans_params *p) {
+	init_centroids(s, p);
+	init_state(s);
+	backend_rc(s, backend_begin(s));
+	if (!s->failed) {
+		run_passes(s, p);
+		s->be->end(s->bh);
+	}
+}
+
+// The fit's result code: the backend's failure first, then an interrupt.
+static int run_result(const run_state *s, char *err) {
+	if (s->failed) {
+		return s->failed;
+	}
+	if (s->stopped) {
+		emeans_error(err, "interrupted");
+		return EMEANS_INTERRUPTED;
+	}
+	return EMEANS_OK;
 }
 
 static int clamp_threads(int threads) {
@@ -610,7 +696,8 @@ int emeans_fit(const float *x, int64_t n, int64_t d, int64_t k, const emeans_par
 	               .perm_len = n,
 	               .min_len = n,
 	               .params = p,
-	               .out = out};
+	               .out = out,
+	               .err = err};
 	int rc = prepare(&s, p, err);
 	if (rc != EMEANS_OK) {
 		return rc;
@@ -621,11 +708,7 @@ int emeans_fit(const float *x, int64_t n, int64_t d, int64_t k, const emeans_par
 	run(&s, p);
 	workspace_free(&s);
 	out->recipe = s.recipe;
-	if (s.stopped) {
-		emeans_error(err, "interrupted");
-		return EMEANS_INTERRUPTED;
-	}
-	return EMEANS_OK;
+	return run_result(&s, err);
 }
 
 //===--------------------------------------------------------------------===//
@@ -639,6 +722,7 @@ struct emeans_stream {
 	int64_t wanted;       // rows the pass still takes
 	int64_t fill;         // rows in ws.rows
 	double pass_obj;
+	int begun;            // the backend has begun, so it must end
 };
 
 static int stream_check(const emeans_params *p, const emeans_output *out, char *err) {
@@ -660,6 +744,7 @@ static void stream_start_pass(emeans_stream *st) {
 // and the start, as emeans_fit has them before its first pass.
 static int stream_setup(emeans_stream *st, emeans_output *out, char *err) {
 	run_state *s = &st->s;
+	s->err = err;
 	s->seed = st->params.seed;
 	s->spherical = st->params.spherical != 0;
 	s->threads = clamp_threads(st->params.threads);
@@ -682,9 +767,14 @@ static int stream_setup(emeans_stream *st, emeans_output *out, char *err) {
 	s->x = s->ws.rows;
 	init_centroids(s, &st->params);
 	init_state(s);
+	rc = backend_begin(s);
+	if (rc != EMEANS_OK) {
+		return rc;
+	}
+	st->begun = 1;
 	emit_frame(s, 0);
 	stream_start_pass(st);
-	return EMEANS_OK;
+	return s->failed;
 }
 
 int emeans_stream_begin(int64_t n, int64_t d, int64_t k, const emeans_params *p, emeans_output *out,
@@ -730,13 +820,13 @@ static int stream_step(emeans_stream *st, char *err) {
 	if (st->fill == 0) {
 		return EMEANS_OK;
 	}
+	s->err = err;
 	if (stopping(s)) {
-		emeans_error(err, "interrupted");
-		return EMEANS_INTERRUPTED;
+		return run_result(s, err);
 	}
-	st->pass_obj += run_batch(s, s->ws.perm, st->fill, st->pass == s->recipe.n_passes - 1);
+	run_batch(s, s->ws.perm, st->fill, st->pass == s->recipe.n_passes - 1, &st->pass_obj);
 	st->fill = 0;
-	return EMEANS_OK;
+	return s->failed;
 }
 
 // Copies up to `count` rows into the buffer, as many as fit and the pass still takes; returns how many.
@@ -780,6 +870,10 @@ int emeans_stream_end_pass(emeans_stream *st, char *err) {
 	}
 	int rc = stream_step(st, err);
 	if (rc == EMEANS_OK) {
+		backend_sync(&st->s);
+		rc = st->s.failed;
+	}
+	if (rc == EMEANS_OK) {
 		st->s.out->obj[st->pass++] = st->pass_obj;
 		if (st->pass < st->s.recipe.n_passes) {
 			stream_start_pass(st);
@@ -793,8 +887,12 @@ int emeans_stream_finish(emeans_stream *st, int64_t *counts, char *err) {
 	if (st->pass < s->recipe.n_passes) {
 		return emeans_error(err, "the stream has passes left");
 	}
+	s->err = err;
 	close_centroids(s);
 	emit_frame(s, 1);
+	if (s->failed) {
+		return s->failed;
+	}
 	if (counts) {
 		memcpy(counts, s->ws.pass_count, (size_t)s->k * sizeof(int64_t));
 	}
@@ -803,6 +901,9 @@ int emeans_stream_finish(emeans_stream *st, int64_t *counts, char *err) {
 }
 
 void emeans_stream_free(emeans_stream *st) {
+	if (st && st->begun) {
+		st->s.be->end(st->s.bh);
+	}
 	if (st && st->s.ws.block) {
 		workspace_free(&st->s);
 	}
