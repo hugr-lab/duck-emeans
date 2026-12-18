@@ -22,6 +22,7 @@ set(EXTENSION_SOURCES
         src/core/parallel.c
         src/core/emeans.c
         src/core/geo.c
+        src/core/spatial.c
         # SQL surface: vector I/O and function registration
         src/functions/vec_io.c
         src/functions/emeans_recipe.c

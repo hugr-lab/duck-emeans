@@ -21,6 +21,7 @@
 #include "emeans_functions.h"
 #include "emeans_query.h"
 #include "geo.h"
+#include "spatial.h"
 #include "vec_io.h"
 
 #include <math.h>
