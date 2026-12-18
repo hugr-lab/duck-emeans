@@ -52,7 +52,7 @@ CC, FILE, FUNCTION, START, END = 1, 6, 7, 9, 10
 
 #: C and C++ only. lizard reads 20-odd languages; this tool exists for the one
 #: crapper cannot.
-SUFFIXES = (".cpp", ".cc", ".cxx", ".c", ".hpp", ".hh", ".h", ".ipp")
+SUFFIXES = (".cpp", ".cc", ".cxx", ".c", ".mm", ".hpp", ".hh", ".h", ".ipp")
 
 
 def crap(cc, coverage):

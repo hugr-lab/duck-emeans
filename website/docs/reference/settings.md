@@ -11,11 +11,27 @@ sidebar_position: 1
 |---|---|---|---|
 | `emeans_threads` | `BIGINT` | 0 | threads one call may use to assign a large batch; 0 means DuckDB's `threads` setting. The result does not depend on it |
 | `emeans_max_work` | `DOUBLE` | 0 | the most work one call may do, in rows × k × d summed over all passes; 0 means no cap |
+| `emeans_gpu` | `VARCHAR` | `'off'` | where `emeans()`, `emeans_spherical()` and `emeans_stream` run their steps: `'off'` on the CPU, `'on'` on the GPU, `'auto'` on the GPU for steps of at least 10⁷ rows × k × d. Only a build with the GPU backend has a GPU; the community build has none |
 
 ```sql
 SET emeans_threads = 4;
 SET emeans_max_work = 1e12;   -- fail up front instead of starting a fit that big
 ```
+
+## GPU
+
+A build of the extension with the Metal backend (macOS on Apple silicon; see
+[Development](../development.md)) can run each step of a fit on the GPU. The community extension is built
+without it, so there `'on'` fails and `'auto'` always uses the CPU.
+
+```sql
+SET emeans_gpu = 'auto';  -- the GPU for large steps, the CPU for small ones
+```
+
+The GPU sums in 32-bit floats. Its result agrees with the CPU's to about 1e-6 relative, not bit for bit:
+labels can differ where a row is as near two centroids as float32 can tell. On one device the same call gives
+the same result every time. Clustering a million 128-d vectors into 256 clusters, the fit itself took 0.30 s
+on an Apple M5 Pro's GPU and 0.69 s on 18 CPU threads.
 
 ## Threads
 

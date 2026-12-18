@@ -110,6 +110,7 @@ void emeans_default_params(emeans_params *p) {
 	p->parallel = NULL;
 	p->parallel_ctx = NULL;
 	p->backend = NULL;
+	p->backend_min_work = 0;
 }
 
 //===--------------------------------------------------------------------===//
@@ -402,11 +403,28 @@ const emeans_backend *emeans_cpu_backend(void) {
 	return &cpu_backend;
 }
 
+// params.backend, unless a step has less work than params.backend_min_work.
+static const emeans_backend *pick_backend(const run_state *s) {
+	const emeans_params *p = s->params;
+	double work = (double)s->recipe.batch_size * (double)s->k * (double)s->d;
+	return p->backend && work >= p->backend_min_work ? p->backend : &cpu_backend;
+}
+
 static int backend_begin(run_state *s) {
-	emeans_backend_state st = {s->x,          s->n,           s->d,         s->k,
-	                           s->spherical,  s->row_floats == 0, s->out->centroids, s->ws.mass,
-	                           s->out->labels, s->ws.pass_sum, s->ws.pass_count, s};
-	s->be = s->params->backend ? s->params->backend : &cpu_backend;
+	emeans_backend_state st = {s->x,
+	                           s->n,
+	                           s->d,
+	                           s->k,
+	                           s->recipe.batch_size,
+	                           s->spherical,
+	                           s->row_floats == 0,
+	                           s->out->centroids,
+	                           s->ws.mass,
+	                           s->out->labels,
+	                           s->ws.pass_sum,
+	                           s->ws.pass_count,
+	                           s};
+	s->be = pick_backend(s);
 	return s->be->begin(s->be->ctx, &st, &s->bh, s->err);
 }
 
@@ -507,7 +525,9 @@ static void revive(run_state *s) {
 
 static void emit_frame(run_state *s, int final) {
 	const emeans_params *p = s->params;
-	backend_sync(s);
+	if (!final) { // the final frame shows the closing means, which a sync would overwrite with the backend's
+		backend_sync(s);
+	}
 	if (p->on_frame && !s->failed) {
 		emeans_frame f = {(double)s->rows_done / (double)s->n, s->step, s->out->centroids, final};
 		p->on_frame(p->frame_ctx, &f);

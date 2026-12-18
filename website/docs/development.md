@@ -23,12 +23,16 @@ GEN=ninja make release   # DuckDB v2.0.1 from the submodule, then build/release/
 The first build takes several minutes; later ones recompile only what changed. Load the result into a DuckDB
 2.0.1 started with `-unsigned`, or into the shell it built, `build/release/duckdb`.
 
+On macOS, `EMEANS_GPU=ON GEN=ninja make release` builds the extension with the Metal step backend instead, for
+`SET emeans_gpu` (see [Settings](./reference/settings.md#gpu)). A plain `make release` builds without it again.
+
 ## Tests
 
 ```sh
 make test_release        # SQL logic tests in DuckDB's unittest
 make test_core           # the C core under AddressSanitizer and UndefinedBehaviorSanitizer
 make test_threads        # the core on 8 threads under ThreadSanitizer
+make test_gpu            # the Metal backend against the CPU (macOS; skips without a GPU)
 make test_interrupt      # emeans_stream stops on con.interrupt() (Python via uv)
 make crap                # CRAP < 10 for every C and C++ function
 make compare_faiss       # against faiss-cpu's NumpyEmeans (Python via uv)

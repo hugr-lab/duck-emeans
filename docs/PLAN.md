@@ -431,6 +431,57 @@ Tests (`make test_core`):
 - **No change to results:** `emeans_fit` gives the same bits as before the refactor (a digest over four shapes,
   spherical and 4 threads included).
 
+### Stage 3: the Metal backend (`src/gpu/emeans_metal.mm`, `EMEANS_GPU=ON make release`)
+
+`emeans_gpu_backend()` (`src/include/emeans_gpu.h`) is an `emeans_backend` built from stage 1's kernels. It adds
+the spherical case (the directions are computed on the GPU, and the distance is 2 − 2 x·u), the closing pass's
+sums, counts and labels, and each step's objective reduced on the GPU in a fixed order.
+
+- **Queueing.** The rows are copied to the GPU once, at `begin`. A stream instead copies each batch into its
+  step's slot. Each step's row indices go to a ring of 8 slots, so a step waits only for the step 8 before it.
+  `sync` waits for all of them, adds the objectives in step order, and hands back the centroids and masses (and
+  the closing sums, counts and labels).
+- **Builds.** CMake builds the backend with `-DEMEANS_GPU=ON` on macOS (Objective-C++, ARC, Foundation, Metal,
+  MPS); other builds link `src/gpu/emeans_gpu_none.c`. The community build is unchanged.
+- **The setting.** `emeans_gpu` takes `'off'` (default), `'on'` (an error without a GPU) or `'auto'`. `'auto'`
+  uses the GPU for steps of at least 1e7 rows × k × d (`params.backend_min_work`). The setting applies to
+  `emeans()`, `emeans_spherical()` and `emeans_stream`. `emeans_trace` and the POINT functions stay on the CPU:
+  a frame syncs, and 2-D steps are far below the threshold.
+
+A stage-2 bug the GPU found: the final frame synced after the closing means, and a GPU sync copies its own EMA
+centroids over them. The final frame no longer syncs. The deferred test backend now keeps its own centroids and
+masses and writes them back at each sync, as a GPU does, so it catches this kind of bug (checked by putting the
+old sync back).
+
+Tests (`make test_gpu`, CI on macOS, and in the CRAP gate's coverage):
+
+- **Separable blobs:** the GPU matches the CPU in every label. Centroids agree within 2e-7, and objectives
+  within 1e-4: at full batches, partial batches and in spherical mode (where the objective is within 1e-3,
+  because 2 − 2 x·u cancels in float32).
+- **Revival:** with two dead clusters, the GPU revives the same number as the CPU.
+- **Uniform noise, 20,000 × 64, k = 100:** the objective is within 1%, and two GPU runs give the same bits.
+- **Fractional passes:** a half pass leaves the skipped rows at label −1.
+- **Streams:** a stream on the GPU matches the CPU within 2e-7.
+- **Threshold and limits:** a step below `backend_min_work` runs on the CPU, bit for bit, and shapes beyond
+  32-bit indices are refused.
+
+The CRAP gate now scores the `.mm` file (lizard reads a `.cpp` copy). On a runner without a Metal device the test
+skips, and the gate leaves the file out.
+
+| 1,000,000 × 128, k = 256, 2 epochs (M5 Pro) | CPU, 18 threads | GPU |
+|---|---:|---:|
+| `emeans_fit` | 0.69 s | 0.30 s (`begin` 0.10 s: upload and shader compile) |
+| `emeans()` in SQL, with the list read | 0.75 s | 0.48–0.61 s |
+| `emeans_stream`, same data | 1.09 s | 1.08 s (the query and its sort dominate) |
+
+Next (stage 4):
+
+- packaging and CI for the GPU build;
+- uploading the rows without a copy (`newBufferWithBytesNoCopy` on page-aligned memory);
+- caching the compiled shaders per device;
+- measuring the `'auto'` threshold per device;
+- a faster product at large d.
+
 ### Open
 
 1. Whether GitHub's macOS runners can run Metal compute in CI; if not, the GPU path is tested locally and CI

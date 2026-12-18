@@ -1036,7 +1036,7 @@ static void test_stream_interrupted(void) {
 //===--------------------------------------------------------------------===//
 
 // A backend that queues every step and runs the queue, through the built-in backend, only at sync: what a GPU
-// backend does. If the core read the centroids, masses, labels, closing sums or objective before a sync, its
+// backend does. Like a GPU it keeps its own centroids and masses and writes them over the core's at each sync. If the core read the centroids, masses, labels, closing sums or objective before a sync, its
 // result would differ from emeans_fit's. When x is not stable (a stream's buffer) a step runs at once, as the
 // contract says it must read its rows before returning.
 typedef struct {
@@ -1049,6 +1049,9 @@ typedef struct {
 
 typedef struct {
 	void *inner;
+	emeans_backend_state state;
+	float shadow_c[64 * 32]; // the "device's" centroids and masses: a sync writes them over the core's, as a GPU
+	double shadow_mass[64];  // backend's does, so a core change not announced by changed() is lost
 	int x_stable;
 	queued_step queue[4096];
 	int64_t queued;
@@ -1057,6 +1060,13 @@ typedef struct {
 	int64_t steps;
 	int fail_begin;
 } deferred;
+
+// The "device's" state after its steps: the core's centroids and masses as the built-in backend left them.
+static void snapshot(deferred *q) {
+	const emeans_backend_state *st = &q->state;
+	memcpy(q->shadow_c, st->centroids, sizeof(float) * (size_t)(st->k * st->d));
+	memcpy(q->shadow_mass, st->mass, sizeof(double) * (size_t)st->k);
+}
 
 static const emeans_backend *cpu(void) {
 	return emeans_cpu_backend();
@@ -1069,6 +1079,9 @@ static int deferred_begin(void *ctx, const emeans_backend_state *state, void **h
 		return EMEANS_INVALID;
 	}
 	q->x_stable = state->x_stable;
+	q->state = *state;
+	memcpy(q->shadow_c, state->centroids, sizeof(float) * (size_t)(state->k * state->d));
+	memcpy(q->shadow_mass, state->mass, sizeof(double) * (size_t)state->k);
 	*handle = q;
 	return cpu()->begin(NULL, state, &q->inner, err);
 }
@@ -1081,7 +1094,9 @@ static int deferred_step(void *handle, const int64_t *rows, int64_t count, doubl
 		return EMEANS_OOM;
 	}
 	if (!q->x_stable) {
-		return cpu()->step(q->inner, rows, count, alpha, closing, obj, err);
+		int rc = cpu()->step(q->inner, rows, count, alpha, closing, obj, err);
+		snapshot(q);
+		return rc;
 	}
 	int64_t *copy = malloc((size_t)count * sizeof(int64_t));
 	memcpy(copy, rows, (size_t)count * sizeof(int64_t));
@@ -1091,6 +1106,10 @@ static int deferred_step(void *handle, const int64_t *rows, int64_t count, doubl
 
 static int deferred_sync(void *handle, char *err) {
 	deferred *q = handle;
+	const emeans_backend_state *st = &q->state;
+	size_t kd = (size_t)(st->k * st->d);
+	memcpy(st->centroids, q->shadow_c, sizeof(float) * kd);
+	memcpy(st->mass, q->shadow_mass, sizeof(double) * (size_t)st->k);
 	int rc = EMEANS_OK;
 	for (int64_t i = 0; i < q->queued; i++) {
 		queued_step *st = &q->queue[i];
@@ -1099,12 +1118,16 @@ static int deferred_sync(void *handle, char *err) {
 	}
 	q->queued = 0;
 	q->syncs++;
+	snapshot(q);
 	return rc ? rc : cpu()->sync(q->inner, err);
 }
 
 static void deferred_changed(void *handle, int64_t j) {
 	deferred *q = handle;
 	q->early_changes += q->queued > 0;
+	const emeans_backend_state *st = &q->state;
+	memcpy(q->shadow_c + j * st->d, st->centroids + j * st->d, sizeof(float) * (size_t)st->d);
+	q->shadow_mass[j] = st->mass[j];
 	cpu()->changed(q->inner, j);
 }
 

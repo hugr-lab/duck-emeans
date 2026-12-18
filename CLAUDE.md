@@ -13,7 +13,8 @@ entry point; what needs the C++ API is in `src/cpp` (docs/PLAN.md, "Moving to th
 ## Hard rules
 
 - `src/core/` and `src/functions/` are C11. C++ goes in `src/cpp/` and follows the stages in
-  docs/PLAN.md; do not add C++ elsewhere until a stage says so.
+  docs/PLAN.md; do not add C++ elsewhere until a stage says so. The one exception is the Metal backend,
+  Objective-C++ in `src/gpu/` (phase 7), behind the C interface `emeans_gpu.h`.
 - `src/functions/` calls DuckDB's C API through `duckdb.h` inside the host (there is no separate C API
   build any more). Tests run on DuckDB 2.0.1 (the submodule); the distribution pipeline also builds and tests
   2.0.0.
@@ -35,6 +36,8 @@ make test_interrupt                 # emeans_stream stops on con.interrupt() (Py
 make crap                           # CRAP < 10 for every C and C++ function; CI fails otherwise
 make compare_faiss                  # against faiss-cpu NumpyEmeans (uv, pinned Python 3.12 env); CI too
 make bench                          # timings for docs/BENCHMARK.md; manual
+make test_gpu                       # the Metal backend against the CPU (macOS; skips without a GPU); CI too
+EMEANS_GPU=ON GEN=ninja make release  # the build with the Metal backend (SET emeans_gpu); a plain build turns it off
 ```
 
 Use `rtk` as a command prefix in this environment (see the user's global instructions).
@@ -71,6 +74,10 @@ Use `rtk` as a command prefix in this environment (see the user's global instruc
   `emeans_cpu_backend()`, the code in `emeans.c`. A GPU backend may queue steps, so the core reads centroids,
   masses, labels and objectives only after the backend's `sync`; `test_backend_*` in `test/c/test_core.c` checks
   that with a backend that defers every step.
+- `src/gpu/emeans_metal.mm`: the Metal backend (`emeans_gpu.h`), in builds with `EMEANS_GPU=ON` on macOS; other
+  builds link `emeans_gpu_none.c`. The SQL setting `emeans_gpu` ('off', 'on', 'auto') picks it for `emeans()`,
+  `emeans_spherical()` and `emeans_stream`. Its kernels are a string compiled at run time; `bench/gpu/` has the
+  prototype and timings. Results agree with the CPU within float32 tolerance, not bit for bit (`test/gpu/test_gpu.c`).
 - `docs/PLAN.md`: the phased plan; `docs/ALGORITHM.md`: the formulas.
 - `website/`: the documentation site (Docusaurus, as the mssql extension's), published by `pages.yml` at the
   root of https://hugr-lab.github.io/duck-emeans/ with the demos under `/demo/`. `cd website && npm ci &&

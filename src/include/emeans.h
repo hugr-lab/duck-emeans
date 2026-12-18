@@ -49,6 +49,7 @@ typedef struct {
 typedef struct {
 	const float *x;      // the rows; a stream's is its batch buffer, overwritten after each step
 	int64_t n, d, k;
+	int64_t batch;       // the most rows one step has (the recipe's batch size)
 	int spherical;
 	int x_stable;        // x keeps its contents for the whole fit; when 0 a step must read its rows before returning
 	float *centroids;    // k x d, and
@@ -106,6 +107,8 @@ typedef struct {
 	void (*parallel)(void *ctx, emeans_task_fn fn, void *arg, int parts);
 	void *parallel_ctx;
 	const emeans_backend *backend; // NULL (default): emeans_cpu_backend()
+	double backend_min_work;       // use backend only when a step has at least this much work, B x k x d;
+	                               // below it, emeans_cpu_backend() (default 0: always)
 } emeans_params;
 
 void emeans_default_params(emeans_params *p);

@@ -7,6 +7,7 @@ report, CRAP = CC^2 * (1 - coverage)^3 + CC):
 
   - test/c/test_core.c with -DEMEANS_FAULT_INJECTION (every out-of-memory path),
   - test/c/test_threads.c,
+  - on macOS, test/gpu/test_gpu.c with the Metal backend (src/gpu/emeans_metal.mm),
   - the SQL logic tests in test/sql, in DuckDB's unittest with the C++ extension linked in and only the
     extension's sources instrumented.
 
@@ -69,6 +70,27 @@ def core_tests():
     return binaries
 
 
+def gpu_test():
+    """On macOS, the Metal backend's test (test/gpu/test_gpu.c) with src/gpu/emeans_metal.mm instrumented;
+    returns the binary, or none elsewhere."""
+    if platform.system() != "Darwin":
+        return []
+    obj = os.path.join(BUILD, "emeans_metal.o")
+    binary = os.path.join(BUILD, "test_gpu")
+    run(["clang++", "-std=c++17", "-fobjc-arc", *COVERAGE_FLAGS, "-Isrc/include", "-c",
+         os.path.join(ROOT, "src/gpu/emeans_metal.mm"), "-o", obj])
+    run(["clang", "-std=c11", "-pthread", *COVERAGE_FLAGS, "-Isrc/include", os.path.join(ROOT, "test/gpu/test_gpu.c"),
+         *CORE, obj, *PLATFORM_FLAGS, "-framework", "Foundation", "-framework", "Metal", "-framework",
+         "MetalPerformanceShaders", "-lc++", "-lm", "-o", binary])
+    out = run([binary], env=profile_env("test_gpu"))
+    if "skipped" in out:
+        # No Metal device (a CI runner may have none): the Objective-C++ is left out of the scores.
+        print(f"crap: {out.strip()}; {', '.join(OBJCXX)} not scored")
+        OBJCXX.clear()
+        return []
+    return [binary]
+
+
 def sql_tests():
     """Build DuckDB and this extension, only the extension instrumented (EMEANS_COVERAGE), and run the SQL
     logic tests in DuckDB's unittest. unittest loads the extension from the build's local repository, as
@@ -100,11 +122,27 @@ def lcov_report(binaries):
     return report
 
 
+# Objective-C++ sources: lizard reads no .mm, so it scores a .cpp copy (the language is C++ with a few
+# Objective-C message sends) and the rows are put back under the real path.
+OBJCXX = ["src/gpu/emeans_metal.mm"]
+
+
+def lizard_objcxx():
+    rows = []
+    for source in OBJCXX:
+        copy = os.path.join("build", "crap", "objcxx", source + ".cpp")
+        os.makedirs(os.path.dirname(os.path.join(ROOT, copy)), exist_ok=True)
+        shutil.copyfile(os.path.join(ROOT, source), os.path.join(ROOT, copy))
+        rows.append(run([*lizard(), "--csv", "-l", "cpp", copy]).replace(copy, source))
+    return "".join(rows)
+
+
 def lizard_csv():
     """lizard's csv over src/; returns its path."""
     path = os.path.join(BUILD, "lizard.csv")
     with open(path, "w") as out:
         out.write(run([*lizard(), "--csv", "-l", "cpp", "src"]))
+        out.write(lizard_objcxx())
     return path
 
 
@@ -119,7 +157,7 @@ def main():
     args = parse_args()
     shutil.rmtree(BUILD, ignore_errors=True)
     os.makedirs(BUILD)
-    report = lcov_report(core_tests() + [sql_tests()])
+    report = lcov_report(core_tests() + gpu_test() + [sql_tests()])
     scorer = [sys.executable, SCORER, "--lizard-csv", lizard_csv(), "--lcov", report, "--threshold", str(args.threshold),
               "--limit", "0" if args.all else "30", "src"]
     return subprocess.run(scorer, cwd=ROOT).returncode
