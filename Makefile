@@ -21,7 +21,7 @@ include extension-ci-tools/makefiles/duckdb_extension.Makefile
 
 EXTENSION_BINARY := build/release/extension/$(EXT_NAME)/$(EXT_NAME).duckdb_extension
 
-CORE_SOURCES := src/core/recipe.c src/core/rng.c src/core/assign.c src/core/parallel.c src/core/emeans.c src/core/geo.c
+CORE_SOURCES := src/core/recipe.c src/core/rng.c src/core/assign.c src/core/parallel.c src/core/emeans.c src/core/geo.c src/core/spatial.c
 
 # On macOS the kernel's dot products go to Accelerate (src/core/assign.c), as in the extension build.
 ifeq ($(shell uname -s),Darwin)
