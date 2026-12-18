@@ -77,6 +77,8 @@ const config: Config = {
   },
 
   themeConfig: {
+    // The link preview (og:image, twitter:image): tools/social_card.py, a real fit by the extension.
+    image: 'img/social-card.png',
     metadata: [
       {name: 'keywords', content: 'DuckDB, e-means, k-means, clustering, embeddings, vector search, IVF, extension, SQL'},
       {name: 'description', content: 'DuckDB extension for e-means clustering: cluster vectors, embeddings and points in SQL, in memory or streamed from a query larger than memory.'},
