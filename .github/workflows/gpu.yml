@@ -1,0 +1,76 @@
+#
+# The GPU build (docs/PLAN.md, phase 7): the extension with the Metal step backend, for DuckDB v2.0.1 on macOS
+# arm64. Built and tested on every pull request and push to main; on a published release the binary is attached
+# to it as emeans-gpu-v2.0.1-osx_arm64.duckdb_extension.gz with a SHA-256 checksum. The community extension is
+# built by MainDistributionPipeline.yml and has no GPU backend.
+#
+# GitHub's macOS arm64 runners have a Metal device (an "Apple Paravirtual device"), so the GPU tests run here.
+#
+name: GPU build (Metal)
+on:
+  push:
+    branches: [main]
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.head_ref || '' }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DUCKDB_VERSION: v2.0.1
+  ASSET: emeans-gpu-v2.0.1-osx_arm64.duckdb_extension.gz
+
+jobs:
+  metal:
+    name: Metal build (osx_arm64, DuckDB v2.0.1)
+    runs-on: macos-latest   # arm64
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: astral-sh/setup-uv@v6
+      - uses: seanmiddleditch/gha-setup-ninja@v6
+      - name: Build with the Metal backend
+        run: EMEANS_GPU=ON GEN=ninja make release
+      - name: The backend against the CPU
+        run: make test_gpu
+      - name: SQL tests, with the GPU-only ones
+        run: make test_gpu_sql
+      - name: The binary in the released DuckDB
+        run: make gpu_smoke
+      - name: Package
+        run: |
+          mkdir -p dist
+          gzip -9 -c build/release/extension/emeans/emeans.duckdb_extension > "dist/$ASSET"
+          (cd dist && shasum -a 256 "$ASSET" > "$ASSET.sha256")
+          cat "dist/$ASSET.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: emeans-gpu-v2.0.1-osx_arm64
+          path: dist/
+          if-no-files-found: error
+
+  attach:
+    name: Attach to the release
+    if: github.event_name == 'release'
+    needs: metal
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # gh release upload
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: emeans-gpu-v2.0.1-osx_arm64
+          path: dist
+      - name: Upload the binary and its checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"

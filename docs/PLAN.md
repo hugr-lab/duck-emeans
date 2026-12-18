@@ -69,8 +69,9 @@ argument once in bind and caches the norms, so the hot path is a plain n × k ×
    WASM), used only for batches with at least 4 million units of work per thread, and Accelerate's sgemm
    for the kernel on macOS. `emeans()` now beats NumpyEmeans on an M5 Pro (docs/BENCHMARK.md).
 7. GPU, as a separate build that users choose: the community extension stays CPU-only, and a second
-   build adds a GPU backend (Metal or MLX on Apple silicon, CUDA elsewhere). In progress: measured, and a
-   design (below); the backend itself is not started.
+   build adds a GPU backend (Metal on Apple silicon; CUDA later). Built in four stages (below, "GPU"): the
+   Metal backend, `SET emeans_gpu`, and a release binary for DuckDB v2.0.1 on osx_arm64 (`gpu.yml`). CUDA and
+   the performance items at the end of stage 4 remain.
 8. Done: the DuckDB-WASM demo (`web/`, GitHub Pages).
 9. Done: the playground in the style of the e-means site's (Lloyd and e-means side by side with Voronoi
    cells, train and held-out test MSE over epochs, playback), in Scala.js and Laminar, on `emeans_trace`
@@ -482,11 +483,38 @@ Next (stage 4):
 - measuring the `'auto'` threshold per device;
 - a faster product at large d.
 
+### Stage 4: packaging and CI (`.github/workflows/gpu.yml`)
+
+- **CI runs Metal.** GitHub's macOS arm64 runners have an "Apple Paravirtual device", and Metal and MPS work on it.
+  The GPU tests run in CI, with the same results as on an M5 Pro (#35). This settles the first open question.
+- **The workflow.** `gpu.yml` runs on every pull request and every push to main. It builds `EMEANS_GPU=ON` for
+  DuckDB v2.0.1 on macOS arm64, then runs:
+  - `make test_gpu`;
+  - `make test_gpu_sql`: every SQL test, plus `test/sql/emeans_gpu_on.test`, which carries
+    `require-env EMEANS_TEST_GPU`, so other builds skip it;
+  - `make gpu_smoke`: the binary loaded into the released DuckDB 2.0.1 (the pip package), with `SET emeans_gpu =
+    'on'`.
+
+  It packages `emeans-gpu-v2.0.1-osx_arm64.duckdb_extension.gz` with a SHA-256 checksum as an artifact. On a
+  published release, a second job with `contents: write` attaches both files to the release.
+- **Installing.** The release binary is not signed by DuckDB. Users start DuckDB with `-unsigned`, then
+  `FORCE INSTALL './emeans.duckdb_extension'` and `LOAD emeans`; this was checked with DuckDB 2.0.1 from pip.
+  `website/docs/gpu.md` has the steps. The community extension is unchanged.
+
+Still to do (not packaging):
+
+- Upload the rows without a copy (`newBufferWithBytesNoCopy` on page-aligned memory).
+- Cache the compiled shaders per device: compiling and uploading the rows took 0.10 s of a 0.30 s fit.
+- Measure the `'auto'` threshold on more than one device.
+- A faster product at large d.
+- A v2.0.0 GPU binary, if anyone needs one.
+- A custom extension repository (`INSTALL emeans FROM '<url>'`) instead of a downloaded file.
+
 ### Open
 
-1. Whether GitHub's macOS runners can run Metal compute in CI; if not, the GPU path is tested locally and CI
-   builds it only.
-2. The work threshold per device, and whether `emeans_stream` (batches uploaded every step) gains at all.
+1. The work threshold per device.
+2. Whether `emeans_stream` (batches uploaded every step) can gain at all: as measured, its query and sort
+   dominate.
 
 ## Later: e-means across machines with DuckDB Scales
 
