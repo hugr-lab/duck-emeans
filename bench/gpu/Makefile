@@ -1,7 +1,7 @@
 # Phase 7 benchmarks (docs/PLAN.md, "GPU"). Manual, macOS only.
 ROOT := ../..
 CORE := $(ROOT)/src/core/recipe.c $(ROOT)/src/core/rng.c $(ROOT)/src/core/assign.c $(ROOT)/src/core/parallel.c \
-	$(ROOT)/src/core/emeans.c $(ROOT)/src/core/geo.c
+	$(ROOT)/src/core/emeans.c $(ROOT)/src/core/geo.c $(ROOT)/src/core/spatial.c
 
 .PHONY: profile metal mlx
 profile:

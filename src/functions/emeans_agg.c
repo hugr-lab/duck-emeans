@@ -21,6 +21,7 @@
 #include "emeans_functions.h"
 #include "emeans_query.h"
 #include "geo.h"
+#include "spatial.h"
 #include "vec_io.h"
 
 #include <math.h>
@@ -482,22 +483,30 @@ int emeans_points_add(void *state, duckdb_data_chunk input, idx_t first, idx_t e
 	return rc;
 }
 
-// Labels as emeans_assign_point gives them for emeans_agg's centroids: Euclidean on (x, y), in double.
-static void label_planar(const agg_state *s, const double *c, int32_t *labels) {
-	for (int64_t i = 0; i < s->n; i++) {
-		double best_d = INFINITY;
-		for (int64_t j = 0; j < s->k; j++) {
-			double dx = s->rows[2 * i] - c[2 * j], dy = s->rows[2 * i + 1] - c[2 * j + 1];
-			double d = dx * dx + dy * dy;
-			if (d < best_d) {
-				best_d = d;
-				labels[i] = (int32_t)j + 1;
-			}
-		}
+// Labels as emeans_assign_point gives them for emeans_agg's centroids: the nearest by squared distance in
+// double (emeans_sq_dist_d), the lowest index among equally near ones, found with a kd-tree over the
+// centroids instead of a scan of all k. Planar: on (x, y). Geographic: on the unit vectors, by chord
+// length, which orders centroids as the great-circle distance does.
+static int label_with_tree(const agg_state *s, const double *c, int64_t d, int32_t *labels, char *err) {
+	emeans_kdtree t;
+	if (emeans_kdtree_build(&t, c, s->k, d, err)) {
+		return 1;
 	}
+	for (int64_t i = 0; i < s->n; i++) {
+		double p[3];
+		if (d == 3) {
+			emeans_lonlat_to_unit_d(s->rows[2 * i], s->rows[2 * i + 1], p);
+		}
+		labels[i] = (int32_t)emeans_kdtree_nearest(&t, d == 3 ? p : s->rows + 2 * i) + 1;
+	}
+	emeans_kdtree_free(&t);
+	return 0;
 }
 
-// The same along the sphere, with the great-circle distance in double, for [longitude, latitude] centroids.
+static int label_planar(const agg_state *s, const double *c, int32_t *labels, char *err) {
+	return label_with_tree(s, c, 2, labels, err);
+}
+
 static int label_geographic(const agg_state *s, const double *c, int32_t *labels, char *err) {
 	double *q = malloc((size_t)(3 * s->k) * sizeof(double));
 	if (!q) {
@@ -506,19 +515,9 @@ static int label_geographic(const agg_state *s, const double *c, int32_t *labels
 	for (int64_t j = 0; j < s->k; j++) {
 		emeans_lonlat_to_unit_d(c[2 * j], c[2 * j + 1], q + 3 * j);
 	}
-	for (int64_t i = 0; i < s->n; i++) {
-		double p[3], best_d = INFINITY;
-		emeans_lonlat_to_unit_d(s->rows[2 * i], s->rows[2 * i + 1], p);
-		for (int64_t j = 0; j < s->k; j++) {
-			double d = emeans_great_circle_m_d(p, q + 3 * j);
-			if (d < best_d) {
-				best_d = d;
-				labels[i] = (int32_t)j + 1;
-			}
-		}
-	}
+	int rc = label_with_tree(s, q, 3, labels, err);
 	free(q);
-	return 0;
+	return rc;
 }
 
 // Vectors as emeans_assign labels them: the float32 kernel against the float centroids.
@@ -561,7 +560,7 @@ static int label_state(const agg_state *s, const layout *l, const float *c, int3
 	double *centroids = output_centroids(s, l, c, &cols);
 	int rc = !centroids ? emeans_error(err, "out of memory")
 	         : s->geographic ? label_geographic(s, centroids, labels, err)
-	                         : (label_planar(s, centroids, labels), 0);
+	                         : label_planar(s, centroids, labels, err);
 	free(centroids);
 	return rc;
 }

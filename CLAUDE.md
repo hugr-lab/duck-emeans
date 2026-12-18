@@ -54,6 +54,10 @@ Use `rtk` as a command prefix in this environment (see the user's global instruc
   the SQL functions give DuckDB's scheduler (`emeans_query_attach`, `src/cpp/emeans_query.cpp`). On macOS the kernel uses Accelerate's
   `cblas_sgemm` (`EMEANS_USE_ACCELERATE`, set by CMake and the Makefile); `use_blas = 0` forces the
   portable loop, so the tests cover both.
+- `src/core/spatial.c`: for points (d <= 3), the kd order, the exact kd-tree nearest centroid that labels
+  `emeans_agg`/`emeans_cluster_id` rows, and `emeans_seed_blocks`, k-means++ over blocks of rows with
+  bounding boxes. A bound only rules something out after lowering it by `EMEANS_BOUND_MARGIN`, so rounding
+  never changes a label or a min_dist (test_kdtree_nearest, test_seed_blocks).
 - `src/core/geo.c`: WKB points, geographic CRSs, longitude/latitude to unit vectors, great-circle
   distance, the row sort. `src/functions/emeans_agg.c` (aggregate) and `emeans_geo.c`
   (`emeans_assign_point`) take the point as ANY: a GEOMETRY parameter would cast `GEOMETRY('OGC:CRS84')`

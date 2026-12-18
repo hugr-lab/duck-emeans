@@ -4,6 +4,7 @@
 #include "emeans_alloc.h"
 #include "parallel.h"
 #include "rng.h"
+#include "spatial.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -35,6 +36,11 @@ typedef struct {
 	int64_t *pass_count;  // counts of the closing pass, k
 	int64_t *perm;        // the pass permutation, n; streaming: 0, 1, ..., B - 1
 	double *min_dist;     // k-means++: each row's squared distance to the nearest chosen centroid, n
+	int64_t *seed_order;  // k-means++ on points: the rows in kd order, n (min_dist then follows this order)
+	int64_t *seed_start;  // ... block b is seed_order[seed_start[b], seed_start[b + 1]), blocks + 1
+	double *seed_max;     // ... the largest min_dist in each block
+	double *seed_sum;     // ... the sum of min_dist over each block, in block order
+	float *seed_box;      // ... each block's bounding box: d lows, then d highs
 	float *rows;          // streaming: the rows of the batch being filled, B x d
 	donor_key *keys;      // k
 	int32_t *batch_label; // B
@@ -54,6 +60,8 @@ typedef struct {
 	int64_t scratch_floats; // per thread
 	int64_t perm_len;       // rows in ws.perm: n, or B when streaming
 	int64_t min_len;        // rows in ws.min_dist: n, or 0 when streaming
+	int64_t seed_rows;      // rows in ws.seed_order: n for k-means++ on points (d <= 3), else 0
+	int64_t seed_blocks;    // room for blocks in the seed_* arrays (0 when seed_rows is 0)
 	int64_t row_floats;     // floats in ws.rows: 0, or B x d when streaming
 	const emeans_params *params;
 	int64_t rows_done;      // rows assigned so far, for the epoch of a frame
@@ -175,9 +183,11 @@ static int prepare(run_state *s, const emeans_params *p, char *err) {
 static double workspace_bytes(const run_state *s, int64_t b) {
 	double k = (double)s->k, kd = k * (double)s->d;
 	double scratch = (double)s->threads * (double)s->scratch_floats;
-	double per_row = 8.0 * ((double)s->perm_len + (double)s->min_len);
-	return 8.0 * (2.0 * kd + k + (double)b) + 8.0 * 2.0 * k + per_row + (double)sizeof(donor_key) * k +
-	       4.0 * ((double)b + 2.0 * k) + 4.0 * (2.0 * kd + scratch + (double)s->row_floats) + 4.0 * (kd + k);
+	double per_row = 8.0 * ((double)s->perm_len + (double)s->min_len + (double)s->seed_rows);
+	double blocks = (double)s->seed_blocks, per_block = 8.0 * (3.0 * blocks + (s->seed_rows ? 1.0 : 0.0));
+	return 8.0 * (2.0 * kd + k + (double)b) + 8.0 * 2.0 * k + per_row + per_block + (double)sizeof(donor_key) * k +
+	       4.0 * ((double)b + 2.0 * k) + 4.0 * (2.0 * kd + scratch + (double)s->row_floats) + 4.0 * (kd + k) +
+	       4.0 * 2.0 * (double)s->d * blocks;
 }
 
 static void *carve(char **cursor, int64_t count, size_t size) {
@@ -229,6 +239,10 @@ static int workspace_alloc(run_state *s, int64_t b, char *err) {
 	ws->pass_count = carve(&cursor, k, sizeof(int64_t));
 	ws->perm = carve(&cursor, s->perm_len, sizeof(int64_t));
 	ws->min_dist = carve(&cursor, s->min_len, sizeof(double));
+	ws->seed_order = carve(&cursor, s->seed_rows, sizeof(int64_t));
+	ws->seed_start = carve(&cursor, s->seed_rows ? s->seed_blocks + 1 : 0, sizeof(int64_t));
+	ws->seed_max = carve(&cursor, s->seed_blocks, sizeof(double));
+	ws->seed_sum = carve(&cursor, s->seed_blocks, sizeof(double));
 	ws->keys = carve(&cursor, k, sizeof(donor_key));
 	ws->batch_label = carve(&cursor, b, sizeof(int32_t));
 	ws->touched = carve(&cursor, k, sizeof(int32_t));
@@ -238,6 +252,7 @@ static int workspace_alloc(run_state *s, int64_t b, char *err) {
 	ws->rows = carve(&cursor, s->row_floats, sizeof(float));
 	float *ct = carve(&cursor, k * d, sizeof(float));
 	float *bias = carve(&cursor, k, sizeof(float));
+	ws->seed_box = carve(&cursor, 2 * d * s->seed_blocks, sizeof(float));
 	emeans_kernel_init(&ws->kernel, ct, bias, k, d, s->spherical);
 	return 0;
 }
@@ -601,10 +616,40 @@ static int64_t weighted_row(run_state *s, emeans_rng *rng, double total) {
 	return last;
 }
 
+// k-means++ on points (d <= 3): the rows in blocks of a kd order (emeans_seed_blocks, spatial.h), so a new
+// centroid only revisits the blocks it can change. The draw has the full pass's distribution but walks the
+// rows in kd order, so a seed picks other rows than the full pass does.
+static emeans_seed_blocks seed_blocks(run_state *s) {
+	return (emeans_seed_blocks) {s->x,           s->n,           s->d,           s->ws.seed_order, s->ws.seed_start,
+	                             s->ws.min_dist, s->ws.seed_max, s->ws.seed_sum, s->ws.seed_box,  0};
+}
+
+static int64_t seed_draw(const emeans_seed_blocks *sb, emeans_rng *rng, double total) {
+	if (!(total > 0)) {
+		return (int64_t)emeans_rng_below(rng, (uint64_t)sb->n);
+	}
+	return emeans_seed_blocks_draw(sb, emeans_rng_open01(rng) * total);
+}
+
+static void init_plus_plus_blocks(run_state *s, emeans_rng *rng) {
+	emeans_seed_blocks sb = seed_blocks(s);
+	emeans_seed_blocks_prepare(&sb);
+	copy_row(s, 0, (int64_t)emeans_rng_below(rng, (uint64_t)s->n));
+	double total = emeans_seed_blocks_update(&sb, s->out->centroids, 1);
+	for (int64_t j = 1; j < s->k && !stopping(s); j++) {
+		copy_row(s, j, seed_draw(&sb, rng, total));
+		total = emeans_seed_blocks_update(&sb, s->out->centroids + j * s->d, 0);
+	}
+}
+
 // k-means++ (Arthur and Vassilvitskii 2007): a uniform first centroid, then each next one drawn with
 // probability proportional to its squared distance from the nearest centroid chosen so far. One pass
-// over the rows per centroid, like a pass of the loop.
+// over the rows per centroid, like a pass of the loop; on points, over the blocks that can change.
 static void init_plus_plus(run_state *s, emeans_rng *rng) {
+	if (s->seed_rows > 0) {
+		init_plus_plus_blocks(s, rng);
+		return;
+	}
 	copy_row(s, 0, (int64_t)emeans_rng_below(rng, (uint64_t)s->n));
 	double total = update_min_dist(s, 0);
 	for (int64_t j = 1; j < s->k && !stopping(s); j++) {
@@ -700,6 +745,14 @@ static int clamp_threads(int threads) {
 	return threads < 1 ? 1 : (threads > EMEANS_MAX_THREADS ? EMEANS_MAX_THREADS : threads);
 }
 
+// k-means++ runs on blocks for points (d <= 3) when it runs at all.
+static void plan_seed_blocks(run_state *s, const emeans_params *p) {
+	if (p->kmeans_plus_plus && !p->init && s->d <= 3) {
+		s->seed_rows = s->n;
+		s->seed_blocks = emeans_seed_blocks_room(s->n);
+	}
+}
+
 int emeans_fit(const float *x, int64_t n, int64_t d, int64_t k, const emeans_params *p, emeans_output *out,
                char *err) {
 	if (!x || !p || !out) {
@@ -722,6 +775,7 @@ int emeans_fit(const float *x, int64_t n, int64_t d, int64_t k, const emeans_par
 	if (rc != EMEANS_OK) {
 		return rc;
 	}
+	plan_seed_blocks(&s, p);
 	if (workspace_alloc(&s, s.recipe.batch_size, err)) {
 		return EMEANS_OOM;
 	}
