@@ -828,7 +828,8 @@ static void test_sq_dist_gather(void) {
 
 // k-means++ computes the distances of a seeding pass in parts once n x d reaches two parts' work (2 x 4e6), and
 // sums them in row order: the same seeds and result, to the bit, on 1 and 4 threads. 8190 rows x d 1000 =
-// 8.19e6 makes two parts of 16 chunks of 256 rows; the last chunk ends in 6 rows outside a block of 8.
+// 8.19e6 is two parts' work, so 4 threads make two parts of 4095 rows (15 chunks of 256 and one of 255) where
+// 1 thread makes one of 8190 (31 chunks and one of 254): the last block is partial in both, 7 rows and 6.
 static void test_kmeans_plus_plus_threads(void) {
 	enum { N = 8190, D = 1000, K = 2 };
 	float *x = malloc((size_t)N * D * sizeof(float));
