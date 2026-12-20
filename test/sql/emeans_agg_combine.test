@@ -1,0 +1,64 @@
+# name: test/sql/emeans_agg_combine.test
+# description: emeans_agg over vectors combines its threads' states without copying points, and the result is the same on any number of threads, also when the combined points were spilled
+# group: [emeans]
+
+require emeans
+
+# 600,000 4-D vectors in 5 row groups (122,880 rows each): an ungrouped aggregate on 18 threads builds a
+# state per thread and Combine hands them to one, so finalize reads several blocks. On one thread there is
+# one state and no Combine. emeans_threads is the same in both runs, so only Combine differs.
+statement ok
+CREATE TABLE vecs AS
+SELECT i, i % 3 AS grp,
+       [((i * 7919) % 10007) / 1000.0, ((i * 104729) % 10009) / 1000.0, (i % 97) / 10.0, (i % 13) * 1.5]::FLOAT[] AS v
+FROM range(600000) r(i);
+
+query I
+SELECT count(DISTINCT row_group_id) >= 4 FROM pragma_storage_info('vecs')
+----
+true
+
+statement ok
+SET emeans_threads = 1;
+
+statement ok
+SET threads = 1;
+
+statement ok
+CREATE TABLE one AS SELECT emeans_agg(v, 5, 1, 11) AS r FROM vecs;
+
+statement ok
+CREATE TABLE one_grouped AS SELECT grp, emeans_agg(v, 4, 1, 11) AS r FROM vecs GROUP BY grp;
+
+statement ok
+SET threads = 18;
+
+statement ok
+CREATE TABLE many AS SELECT emeans_agg(v, 5, 1, 11) AS r FROM vecs;
+
+statement ok
+CREATE TABLE many_grouped AS SELECT grp, emeans_agg(v, 4, 1, 11) AS r FROM vecs GROUP BY grp;
+
+query II
+SELECT one.r = many.r, many.r.n FROM one, many
+----
+true	600000
+
+query II
+SELECT count(*), sum(m.r.n) FROM one_grouped o JOIN many_grouped m USING (grp) WHERE o.r = m.r
+----
+3	600000
+
+# The combined state's blocks are unpinned between callbacks, so the buffer manager may write them to the
+# temp directory; finalize pins each one back while it reads it. 600,000 x 4 doubles are 19 MB, the float32
+# matrix and its sort buffer 9.6 MB each: under a 40 MB limit on 4 threads, some blocks are spilled.
+statement ok
+SET threads = 4;
+
+statement ok
+SET memory_limit = '40MB';
+
+query I
+SELECT one.r = t.r FROM one, (SELECT emeans_agg(v, 5, 1, 11) AS r FROM vecs) t
+----
+true

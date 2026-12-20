@@ -30,13 +30,24 @@
 
 #define N_FIELDS 7
 
-// A group's points live in an emeans_mem.h block, cap x dim doubles as given: (x, y), (longitude,
-// latitude) or the vector. A callback pins the states it touches and unpins them before it returns, so
-// between callbacks the buffer manager may write the points to temp_directory (pin_list).
+// Points that Combine took over from another state: a block of n x dim doubles, unpinned between callbacks.
+typedef struct {
+	emeans_block *block;
+	int64_t n;
+} agg_part;
+
+// A group's points live in emeans_mem.h blocks, dim doubles each as given: (x, y), (longitude, latitude)
+// or the vector. Update appends to the state's own block (own of cap rows); Combine moves the source's
+// blocks onto the target's parts without copying a point, and finalize reads them all into the float32
+// matrix it fits. A callback pins the states it touches and unpins them before it returns, so between
+// callbacks the buffer manager may write the points to temp_directory (pin_list).
 typedef struct {
 	emeans_block *block;
 	double *rows; // the block's data while pinned, NULL otherwise
-	int64_t n, cap, dim;
+	int64_t own, cap, dim;
+	int64_t n; // own and parts together
+	agg_part *parts;
+	int64_t n_parts, parts_cap;
 	int64_t k;
 	double nepochs;
 	uint32_t seed;
@@ -105,8 +116,8 @@ static int grow(agg_state *s, int64_t need, pin_list *pins, char *err) {
 		return 1;
 	}
 	double *rows = emeans_block_data(grown);
-	if (s->n) {
-		memcpy(rows, s->rows, (size_t)(s->n * s->dim) * sizeof(double));
+	if (s->own) {
+		memcpy(rows, s->rows, (size_t)(s->own * s->dim) * sizeof(double));
 	}
 	if (!s->block) {
 		pins->states[pins->n++] = s;
@@ -118,19 +129,24 @@ static int grow(agg_state *s, int64_t need, pin_list *pins, char *err) {
 	return 0;
 }
 
-static int append_rows(agg_state *s, const double *rows, int64_t count, int64_t dim, pin_list *pins, char *err) {
+static int set_dim(agg_state *s, int64_t dim, char *err) {
 	if (s->dim != 0 && s->dim != dim) {
 		snprintf(err, EMEANS_ERR_LEN, "points have %lld dimensions, earlier ones %lld", (long long)dim,
 		         (long long)s->dim);
 		return 1;
 	}
 	s->dim = dim;
-	int64_t need = s->n + count;
-	if (pin_state(s, pins, err) || (need > s->cap && grow(s, need, pins, err))) {
+	return 0;
+}
+
+static int append_row(agg_state *s, const double *row, int64_t dim, pin_list *pins, char *err) {
+	int64_t need = s->own + 1;
+	if (set_dim(s, dim, err) || pin_state(s, pins, err) || (need > s->cap && grow(s, need, pins, err))) {
 		return 1;
 	}
-	memcpy(s->rows + s->n * dim, rows, (size_t)(count * dim) * sizeof(double));
-	s->n = need;
+	memcpy(s->rows + s->own * dim, row, (size_t)dim * sizeof(double));
+	s->own = need;
+	s->n++;
 	return 0;
 }
 
@@ -262,7 +278,7 @@ static int update_row(idx_t row, update_ctx *ctx, agg_state *s, char *err) {
 	}
 	s->geometry = ctx->geometry;
 	return read_args(&ctx->args, row, &k, &nepochs, &seed, err) ||
-	       set_args(s, k, nepochs, seed, ctx->geographic, err) || append_rows(s, ctx->row, 1, dim, &ctx->pins, err);
+	       set_args(s, k, nepochs, seed, ctx->geographic, err) || append_row(s, ctx->row, dim, &ctx->pins, err);
 }
 
 // The context for a chunk's rows. Returns 0, or 1 with err when the points are neither geometries nor lists of
@@ -305,22 +321,49 @@ int emeans_agg_update(duckdb_data_chunk input, void **states, const emeans_agg_c
 	return rc;
 }
 
-static int combine_one(agg_state *src, agg_state *dst, pin_list *pins, char *err) {
+// Room for `need` parts on s.
+static int reserve_parts(agg_state *s, int64_t need, char *err) {
+	if (need <= s->parts_cap) {
+		return 0;
+	}
+	int64_t cap = need > 2 * s->parts_cap ? need : 2 * s->parts_cap;
+	agg_part *grown = realloc(s->parts, (size_t)cap * sizeof(agg_part));
+	if (!grown) {
+		return emeans_error(err, "out of memory");
+	}
+	s->parts = grown;
+	s->parts_cap = cap;
+	return 0;
+}
+
+// The source's own block, then its parts, in that order: the order its points would have been copied in.
+static void move_parts(agg_state *src, agg_state *dst) {
+	if (src->block) {
+		dst->parts[dst->n_parts++] = (agg_part) {src->block, src->own};
+	}
+	for (int64_t p = 0; p < src->n_parts; p++) {
+		dst->parts[dst->n_parts++] = src->parts[p];
+	}
+	dst->n += src->n;
+	free(src->parts);
+	memset(src, 0, sizeof(*src));
+}
+
+// The source's points become the target's, in O(1) of the points: their blocks change hands, unpinned.
+static int combine_one(agg_state *src, agg_state *dst, char *err) {
 	if (src->n == 0) {
 		return 0;
 	}
 	dst->geometry = src->geometry;
-	return pin_state(src, pins, err) || set_args(dst, src->k, src->nepochs, src->seed, src->geographic, err) ||
-	       append_rows(dst, src->rows, src->n, src->dim, pins, err);
+	return set_args(dst, src->k, src->nepochs, src->seed, src->geographic, err) || set_dim(dst, src->dim, err) ||
+	       reserve_parts(dst, dst->n_parts + src->n_parts + 1, err) || (move_parts(src, dst), 0);
 }
 
 int emeans_agg_combine(void **sources, void **targets, idx_t count, const emeans_agg_context *c, char *err) {
-	agg_state *pinned[2];
-	pin_list pins = {c->mem, pinned, 0};
+	(void)c;
 	int rc = 0;
 	for (idx_t i = 0; rc == 0 && i < count; i++) {
-		rc = combine_one((agg_state *)sources[i], (agg_state *)targets[i], &pins, err);
-		unpin_all(&pins);
+		rc = combine_one((agg_state *)sources[i], (agg_state *)targets[i], err);
 	}
 	return rc;
 }
@@ -338,26 +381,63 @@ typedef struct {
 	int planar;
 } layout;
 
-static layout make_layout(const agg_state *s, int geometry) {
-	layout l = {s->geographic ? 3 : s->dim, {0, 0}, geometry && !s->geographic};
-	for (int64_t i = 0; l.planar && i < s->n; i++) {
-		l.origin[0] = i == 0 || s->rows[2 * i] < l.origin[0] ? s->rows[2 * i] : l.origin[0];
-		l.origin[1] = i == 0 || s->rows[2 * i + 1] < l.origin[1] ? s->rows[2 * i + 1] : l.origin[1];
+// Calls fn on each block of s's points in turn: the own block (pinned by the caller), then each part, pinned
+// while fn reads it.
+typedef void (*rows_fn)(const agg_state *s, const double *rows, int64_t n, void *arg);
+
+static int each_block(agg_state *s, rows_fn fn, void *arg, char *err) {
+	fn(s, s->rows, s->own, arg);
+	for (int64_t p = 0; p < s->n_parts; p++) {
+		if (emeans_block_pin(s->parts[p].block, err)) {
+			return 1;
+		}
+		fn(s, emeans_block_data(s->parts[p].block), s->parts[p].n, arg);
+		emeans_block_unpin(s->parts[p].block);
 	}
-	return l;
+	return 0;
 }
 
-static void to_matrix(const agg_state *s, const layout *l, float *x) {
-	for (int64_t i = 0; i < s->n; i++) {
-		const double *r = s->rows + i * s->dim;
+static void lower_origin(const agg_state *s, const double *rows, int64_t n, void *arg) {
+	layout *l = arg;
+	for (int64_t i = 0; i < n; i++) {
+		l->origin[0] = rows[i * s->dim] < l->origin[0] ? rows[i * s->dim] : l->origin[0];
+		l->origin[1] = rows[i * s->dim + 1] < l->origin[1] ? rows[i * s->dim + 1] : l->origin[1];
+	}
+}
+
+// s is pinned. Returns 0, or 1 with err when a part cannot be read back.
+static int make_layout(agg_state *s, int geometry, layout *l, char *err) {
+	*l = (layout) {s->geographic ? 3 : s->dim, {INFINITY, INFINITY}, geometry && !s->geographic};
+	if (!l->planar) {
+		l->origin[0] = l->origin[1] = 0;
+		return 0;
+	}
+	return each_block(s, lower_origin, l, err);
+}
+
+typedef struct {
+	const layout *l;
+	float *x; // where the next block's rows go
+} matrix_fill;
+
+static void rows_to_matrix(const agg_state *s, const double *rows, int64_t n, void *arg) {
+	matrix_fill *f = arg;
+	for (int64_t i = 0; i < n; i++) {
+		const double *r = rows + i * s->dim;
 		if (s->geographic) {
-			emeans_lonlat_to_unit(r[0], r[1], x + i * 3);
+			emeans_lonlat_to_unit(r[0], r[1], f->x + i * 3);
 			continue;
 		}
 		for (int64_t t = 0; t < s->dim; t++) {
-			x[i * s->dim + t] = (float)(r[t] - (l->planar && t < 2 ? l->origin[t] : 0.0));
+			f->x[i * s->dim + t] = (float)(r[t] - (f->l->planar && t < 2 ? f->l->origin[t] : 0.0));
 		}
 	}
+	f->x += n * f->l->dim;
+}
+
+static int to_matrix(agg_state *s, const layout *l, float *x, char *err) {
+	matrix_fill f = {l, x};
+	return each_block(s, rows_to_matrix, &f, err);
 }
 
 // The centroids for output: [longitude, latitude] for geographic runs, (x, y) or the vector otherwise.
@@ -439,7 +519,7 @@ static void fit_params(const agg_state *s, const emeans_agg_context *c, emeans_p
 // The fit of a state's points: in canonical form and sorted, so the result does not depend on the order
 // rows arrived in. The sort buffer goes back before the fit, which takes its own workspace. s is pinned;
 // on success b holds the centroids in b->c and out describes the run.
-static int fit_model(const agg_state *s, const emeans_agg_context *c, const layout *l, fit_buffers *b,
+static int fit_model(agg_state *s, const emeans_agg_context *c, const layout *l, fit_buffers *b,
                      emeans_output *out, char *err) {
 	emeans_params p;
 	fit_params(s, c, &p);
@@ -449,7 +529,9 @@ static int fit_model(const agg_state *s, const emeans_agg_context *c, const layo
 		return 1;
 	}
 	float *x = emeans_block_data(b->x);
-	to_matrix(s, l, x);
+	if (to_matrix(s, l, x, err)) {
+		return 1;
+	}
 	emeans_sort_rows(x, emeans_block_data(b->tmp), s->n, l->dim);
 	emeans_block_free(b->tmp);
 	b->tmp = NULL;
@@ -457,11 +539,12 @@ static int fit_model(const agg_state *s, const emeans_agg_context *c, const layo
 	return emeans_fit(x, s->n, l->dim, s->k, &p, out, err) != EMEANS_OK;
 }
 
-static int fit_state(const agg_state *s, const emeans_agg_context *c, duckdb_vector result, idx_t row, char *err) {
-	layout l = make_layout(s, s->geometry);
+static int fit_state(agg_state *s, const emeans_agg_context *c, duckdb_vector result, idx_t row, char *err) {
+	layout l;
 	fit_buffers b = {NULL, NULL, NULL, NULL, NULL};
 	emeans_output out;
-	int rc = fit_model(s, c, &l, &b, &out, err) || write_result(result, row, s, &l, &out, err);
+	int rc = make_layout(s, s->geometry, &l, err) || fit_model(s, c, &l, &b, &out, err) ||
+	         write_result(result, row, s, &l, &out, err);
 	free_fit(&b);
 	return rc;
 }
@@ -496,7 +579,12 @@ void emeans_points_init(void *state) {
 }
 
 void emeans_points_free(void *state) {
-	emeans_block_free(((agg_state *)state)->block);
+	agg_state *s = state;
+	emeans_block_free(s->block);
+	for (int64_t p = 0; p < s->n_parts; p++) {
+		emeans_block_free(s->parts[p].block);
+	}
+	free(s->parts);
 }
 
 int emeans_points_add(void *state, duckdb_data_chunk input, idx_t first, idx_t end, emeans_mem *mem, bool *kept,
@@ -602,6 +690,8 @@ int64_t emeans_points_count(const void *state) {
 	return ((const agg_state *)state)->n;
 }
 
+// A window frame's state is built by emeans_points_add alone and never combined, so it has no parts: the
+// label_* functions read all n points from the own block.
 int emeans_points_label(void *state, const emeans_agg_context *c, int32_t *labels, char *err) {
 	agg_state *s = state;
 	agg_state *pinned[1];
@@ -609,10 +699,12 @@ int emeans_points_label(void *state, const emeans_agg_context *c, int32_t *label
 	if (pin_state(s, &pins, err)) {
 		return 1;
 	}
-	layout l = make_layout(s, s->geometry); // reads the points, so after the pin
+	layout l;
 	fit_buffers b = {NULL, NULL, NULL, NULL, NULL};
 	emeans_output out;
-	int rc = fit_model(s, c, &l, &b, &out, err) || label_state(s, &l, b.c, labels, err);
+	// make_layout reads the points, so after the pin
+	int rc = make_layout(s, s->geometry, &l, err) || fit_model(s, c, &l, &b, &out, err) ||
+	         label_state(s, &l, b.c, labels, err);
 	free_fit(&b);
 	unpin_all(&pins);
 	return rc;
