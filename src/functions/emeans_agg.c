@@ -175,19 +175,32 @@ static int read_geometry(duckdb_vector vec, idx_t row, int geographic, double *x
 	return 0;
 }
 
-static bool arg_valid(duckdb_data_chunk input, idx_t col, idx_t row) {
-	return col < duckdb_data_chunk_get_column_count(input) &&
-	       emeans_row_is_valid(duckdb_data_chunk_get_vector(input, col), row);
+// The chunk's argument columns (points, k, nepochs, seed), looked up once per chunk: their data and validity.
+// A column the call leaves out has neither.
+#define N_ARGS 4
+typedef struct {
+	const void *data[N_ARGS];
+	uint64_t *validity[N_ARGS];
+	idx_t count;
+} arg_columns;
+
+static void arg_columns_init(arg_columns *a, duckdb_data_chunk input) {
+	a->count = duckdb_data_chunk_get_column_count(input);
+	for (idx_t col = 0; col < N_ARGS && col < a->count; col++) {
+		duckdb_vector vec = duckdb_data_chunk_get_vector(input, col);
+		a->data[col] = duckdb_vector_get_data(vec);
+		a->validity[col] = duckdb_vector_get_validity(vec);
+	}
 }
 
-static void *arg_data(duckdb_data_chunk input, idx_t col) {
-	return duckdb_vector_get_data(duckdb_data_chunk_get_vector(input, col));
+static bool arg_valid(const arg_columns *a, idx_t col, idx_t row) {
+	return col < a->count && duckdb_validity_row_is_valid(a->validity[col], row);
 }
 
-static int read_args(duckdb_data_chunk input, idx_t row, int64_t *k, double *nepochs, uint32_t *seed, char *err) {
-	*k = ((const int64_t *)arg_data(input, 1))[row];
-	*nepochs = arg_valid(input, 2, row) ? ((const double *)arg_data(input, 2))[row] : 5.0;
-	int64_t s = arg_valid(input, 3, row) ? ((const int64_t *)arg_data(input, 3))[row] : 1234;
+static int read_args(const arg_columns *a, idx_t row, int64_t *k, double *nepochs, uint32_t *seed, char *err) {
+	*k = ((const int64_t *)a->data[1])[row];
+	*nepochs = arg_valid(a, 2, row) ? ((const double *)a->data[2])[row] : 5.0;
+	int64_t s = arg_valid(a, 3, row) ? ((const int64_t *)a->data[3])[row] : 1234;
 	if (s < 0 || s > (int64_t)UINT32_MAX) {
 		snprintf(err, EMEANS_ERR_LEN, "seed must be in [0, 4294967295], got %lld", (long long)s);
 		return 1;
@@ -200,6 +213,8 @@ typedef struct {
 	duckdb_vector points;
 	int geometry;
 	int geographic;
+	arg_columns args;
+	emeans_list_reader reader; // the points, when they are vectors
 	emeans_buffer buf; // a vector point, as read
 	double *row;       // the point as stored
 	int64_t row_cap;
@@ -225,7 +240,7 @@ static int read_point(update_ctx *ctx, idx_t row, int64_t *dim, char *err) {
 		*dim = 2;
 		return reserve_row(ctx, 2, err) ? 2 : read_geometry(ctx->points, row, ctx->geographic, ctx->row, err);
 	}
-	if (emeans_read_vector(ctx->points, row, &ctx->buf, dim, err) || reserve_row(ctx, *dim, err)) {
+	if (emeans_list_reader_vector(&ctx->reader, row, &ctx->buf, dim, err) || reserve_row(ctx, *dim, err)) {
 		return 2;
 	}
 	for (int64_t t = 0; t < *dim; t++) {
@@ -234,8 +249,8 @@ static int read_point(update_ctx *ctx, idx_t row, int64_t *dim, char *err) {
 	return 0;
 }
 
-static int update_row(duckdb_data_chunk input, idx_t row, update_ctx *ctx, agg_state *s, char *err) {
-	if (!arg_valid(input, 0, row) || !arg_valid(input, 1, row)) {
+static int update_row(idx_t row, update_ctx *ctx, agg_state *s, char *err) {
+	if (!arg_valid(&ctx->args, 0, row) || !arg_valid(&ctx->args, 1, row)) {
 		return 0;
 	}
 	int64_t k, dim = 0;
@@ -246,26 +261,47 @@ static int update_row(duckdb_data_chunk input, idx_t row, update_ctx *ctx, agg_s
 		return rc == 2;
 	}
 	s->geometry = ctx->geometry;
-	return read_args(input, row, &k, &nepochs, &seed, err) || set_args(s, k, nepochs, seed, ctx->geographic, err) ||
-	       append_rows(s, ctx->row, 1, dim, &ctx->pins, err);
+	return read_args(&ctx->args, row, &k, &nepochs, &seed, err) ||
+	       set_args(s, k, nepochs, seed, ctx->geographic, err) || append_rows(s, ctx->row, 1, dim, &ctx->pins, err);
+}
+
+// The context for a chunk's rows. Returns 0, or 1 with err when the points are neither geometries nor lists of
+// numbers; the context is to be freed either way.
+static int update_ctx_init(update_ctx *ctx, duckdb_data_chunk input, pin_list pins, char *err) {
+	memset(ctx, 0, sizeof(*ctx));
+	ctx->points = duckdb_data_chunk_get_vector(input, 0);
+	ctx->geometry = is_geometry(ctx->points);
+	ctx->geographic = column_is_geographic(ctx->points);
+	ctx->pins = pins;
+	arg_columns_init(&ctx->args, input);
+	if (check_points_type(ctx->points, err)) {
+		return 1;
+	}
+	if (!ctx->geometry) {
+		emeans_list_reader_init(&ctx->reader, ctx->points);
+	}
+	return 0;
+}
+
+static void update_ctx_free(update_ctx *ctx) {
+	unpin_all(&ctx->pins);
+	emeans_buffer_free(&ctx->buf);
+	free(ctx->row);
 }
 
 int emeans_agg_update(duckdb_data_chunk input, void **states, const emeans_agg_context *c, char *err) {
 	idx_t count = duckdb_data_chunk_get_size(input);
-	duckdb_vector points = duckdb_data_chunk_get_vector(input, 0);
 	pin_list pins = {c->mem, malloc((count ? count : 1) * sizeof(agg_state *)), 0};
 	if (!pins.states) {
 		return emeans_error(err, "out of memory");
 	}
-	update_ctx ctx = {points, is_geometry(points), column_is_geographic(points), {NULL, 0, 0, NULL, NULL}, NULL, 0, pins};
-	int rc = check_points_type(points, err);
+	update_ctx ctx;
+	int rc = update_ctx_init(&ctx, input, pins, err);
 	for (idx_t row = 0; rc == 0 && row < count; row++) {
-		rc = update_row(input, row, &ctx, (agg_state *)states[row], err);
+		rc = update_row(row, &ctx, (agg_state *)states[row], err);
 	}
-	unpin_all(&ctx.pins);
+	update_ctx_free(&ctx);
 	free(pins.states);
-	emeans_buffer_free(&ctx.buf);
-	free(ctx.row);
 	return rc;
 }
 
@@ -466,19 +502,15 @@ void emeans_points_free(void *state) {
 int emeans_points_add(void *state, duckdb_data_chunk input, idx_t first, idx_t end, emeans_mem *mem, bool *kept,
                       char *err) {
 	agg_state *s = state;
-	duckdb_vector points = duckdb_data_chunk_get_vector(input, 0);
 	agg_state *pinned[1];
-	update_ctx ctx = {points,   is_geometry(points), column_is_geographic(points), {NULL, 0, 0, NULL, NULL},
-	                  NULL,     0,                   {mem, pinned, 0}};
-	int rc = check_points_type(points, err);
+	update_ctx ctx;
+	int rc = update_ctx_init(&ctx, input, (pin_list) {mem, pinned, 0}, err);
 	for (idx_t row = first; rc == 0 && row < end; row++) {
 		int64_t before = s->n;
-		rc = update_row(input, row, &ctx, s, err);
+		rc = update_row(row, &ctx, s, err);
 		kept[row - first] = s->n > before;
 	}
-	unpin_all(&ctx.pins);
-	emeans_buffer_free(&ctx.buf);
-	free(ctx.row);
+	update_ctx_free(&ctx);
 	return rc;
 }
 

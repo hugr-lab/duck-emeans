@@ -1,0 +1,76 @@
+# name: test/sql/emeans_read.test
+# description: the list reader checks element NULLs 64 at a time and copies FLOAT and DOUBLE lists in one loop; the errors name the same vector and element as one element at a time would
+# group: [emeans]
+
+require emeans
+
+# Vectors of 100 elements: each spans two or three 64-bit words of the element validity, starting at a
+# different bit, and vector 4 (i = 3) has its NULL at element 65, past its first word. Every other vector has
+# no NULL.
+statement ok
+CREATE TABLE long AS
+SELECT i, list_transform(range(100), lambda j: CASE WHEN i = 3 AND j = 64 THEN NULL ELSE ((i * 31 + j * 7) % 13)::FLOAT END) AS v
+FROM range(6) r(i);
+
+statement error
+SELECT emeans(list(v ORDER BY i), 2) FROM long
+----
+emeans: vector 4 has a NULL at element 65
+
+statement error
+SELECT emeans_agg(v, 2) FROM long
+----
+has a NULL at element 65
+
+statement error
+SELECT emeans_assign(v, [list_transform(range(100), lambda j: 0.0)]) FROM long WHERE i = 3
+----
+emeans_assign: vector 1 has a NULL at element 65
+
+# A NULL at each of 20 and 21, on either side of wherever the word boundary falls in between for some layout;
+# the message names the element either way.
+statement error
+SELECT emeans(list(list_transform(range(100), lambda j: CASE WHEN i = 3 AND j = 19 THEN NULL ELSE j::FLOAT END) ORDER BY i), 2)
+FROM range(6) r(i)
+----
+emeans: vector 4 has a NULL at element 20
+
+statement error
+SELECT emeans(list(list_transform(range(100), lambda j: CASE WHEN i = 3 AND j = 20 THEN NULL ELSE j::FLOAT END) ORDER BY i), 2)
+FROM range(6) r(i)
+----
+emeans: vector 4 has a NULL at element 21
+
+# A row whose k is NULL is skipped, so its NULL element is never read; the words it shares with the rows
+# around it are, and have no NULL in their ranges. The result is that of the other rows alone.
+query I
+SELECT (SELECT emeans_agg(v, CASE WHEN i = 3 THEN NULL ELSE 2 END) FROM long) =
+       (SELECT emeans_agg(v, 2) FROM long WHERE i <> 3)
+----
+true
+
+# DOUBLE elements are read as float: 1e300 becomes infinity and is refused like a NaN.
+statement error
+SELECT emeans([[1.0, 2.0], [1e300, 2.0]]::DOUBLE[][], 1)
+----
+emeans: vector 2 contains NaN or infinity
+
+statement error
+SELECT emeans_agg(v, 1) FROM (VALUES ([1.0, 2.0]::DOUBLE[]), ([3.0, 1e300]::DOUBLE[])) t(v)
+----
+contains NaN or infinity
+
+# FLOAT, DOUBLE, INTEGER and DECIMAL lists of the same small integers read the same, so give the same fit:
+# every value is exact in each type, and a DECIMAL(9,2) of 4.00 is 400 / 100.
+statement ok
+CREATE MACRO fit(x) AS emeans(x, 2, 2, 7).centroids;
+
+statement ok
+CREATE TABLE small AS SELECT [[(i % 5), (i % 7), (i % 3)] FOR i IN range(40)] AS v;
+
+query III
+SELECT fit(v::FLOAT[][]) = fit(v::DOUBLE[][]), fit(v::FLOAT[][]) = fit(v::INTEGER[][]),
+       fit(v::FLOAT[][]) = fit(v::DECIMAL(9,2)[][])
+FROM small
+----
+true	true	true
