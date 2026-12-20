@@ -84,3 +84,48 @@ row: 8 s for the same 100,000 rows.
 
 What the extension does better already: no data leaves DuckDB, the vectors can be any list or array
 column, and many small clusterings in one query (`GROUP BY`) run in parallel across DuckDB's threads.
+
+## k-means++ seeding (`emeans_agg`, `emeans_cluster_id`)
+
+The aggregate and the window function start from k-means++ seeds, which take one pass over the rows per
+centroid: n × k × d multiply-adds, more than a whole e-means fit at large k. Until 20 December 2026 that
+pass ran on one thread, one row at a time, and at n = 1,000,000, d = 128, k = 256 the seeding was 99.7% of
+the run (profiled with macOS `sample`), against 2% for reading the input. Three changes, with the same
+seeds and results to the bit:
+
+- the pass is split across `emeans_threads` parts, by the same rule as a batch (at least 4 million units of
+  work, here n × d, per part), and the total weight is summed afterwards in row order on one thread, so the
+  draws do not depend on the thread count;
+- the distances are computed 8 rows at a time (`emeans_sq_dist_gather`): each row keeps its own sum, in the
+  same order as `emeans_sq_dist`, so the dependent additions of 8 rows overlap. Every row goes through that
+  block code, whichever rows it is computed with, so a compiler that fuses multiply-adds differently in
+  the block than in `emeans_sq_dist` changes the last bits on that platform, never the thread independence;
+- a row is passed over when the new centroid cannot come closer than the nearest one chosen
+  (triangle inequality: squared distance between the two centroids at least 4 × the row's squared
+  distance, with a 1e-6 margin for rounding). On mixtures of Gaussians it skips about 25% of the rows when k
+  is half the number of true clusters and 85% when k is four times it. It needs 4 bytes per row more.
+
+Measured on 20 December 2026 on the Apple M5 Pro (18 cores, macOS 27), DuckDB 2.0.1 (Python wheel), the
+extension from main at 0cf6030 against this change; `emeans_agg(v, 256)` over a FLOAT[d] column of 512 centres
+(uniform in [−3, 3] per coordinate) plus uniform noise in [−1, 1], default `memory_limit`, `preserve_insertion_order` on, `emeans_threads` =
+`threads`. Median of 3, each run a fresh process, the two builds alternating, at a load average below 6 (the
+machine had other work at times; runs at higher load were discarded and repeated):
+
+| n | d | threads | before | after | speedup |
+|---:|---:|---:|---:|---:|---:|
+| 1,000,000 | 16 | 1 | 3.42 s | 3.52 s | 0.97× |
+| 1,000,000 | 16 | 18 | 1.94 s | 1.13 s | 1.7× |
+| 1,000,000 | 128 | 1 | 20.4 s | 12.9 s | 1.6× |
+| 1,000,000 | 128 | 18 | 17.7 s | 4.25 s | 4.2× |
+| 250,000 | 768 | 1 | 38.6 s | 18.4 s | 2.1× |
+| 250,000 | 768 | 18 | 36.9 s | 5.38 s | 6.9× |
+
+Peak RSS is unchanged (3.67 GB at d = 128 on one thread). At d = 16 on one thread the test that passes a row
+over costs more than it saves. After the change the seeding is still about 70% of the d = 128 run on 18
+threads; a faster pass would need different arithmetic (float sums, or the |x|² − 2x·c + |c|² expansion
+through BLAS), which changes the seeds.
+
+### Performance history
+
+- 2026-12-20, k-means++ seeding in parts, 8 rows at a time, triangle-inequality skip: `emeans_agg`
+  1,000,000 × 128, k = 256, 18 threads 17.7 s → 4.25 s (table above). Same results to the bit.

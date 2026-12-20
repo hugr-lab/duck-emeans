@@ -800,6 +800,54 @@ static void test_kmeans_plus_plus(void) {
 	CHECK(fit(x, 10, 2, 2, &p, &r) == EMEANS_OK, "%s", r.err);
 }
 
+// emeans_sq_dist_gather interleaves rows but keeps each row's chain of additions, so it agrees with
+// emeans_sq_dist for whole blocks of 8 rows and for a last block filled up by repeating its last row (19 =
+// 2 x 8 + 3, the rows out of order). To the last bit with Apple clang; a compiler may fuse the multiply-adds
+// of one and not the other, which changes the last bits only (relative 1e-12 here, sums of 7 terms near 10).
+static void test_sq_dist_gather(void) {
+	enum { N = 19, D = 7 };
+	float x[N * D], c[D];
+	for (int i = 0; i < N * D; i++) {
+		x[i] = (float)sin(i * 0.731) * 3.0f;
+	}
+	for (int t = 0; t < D; t++) {
+		c[t] = (float)cos(t * 1.9);
+	}
+	int64_t rows[N];
+	for (int i = 0; i < N; i++) {
+		rows[i] = (i * 7) % N;
+	}
+	double out[N];
+	emeans_sq_dist_gather(x, D, rows, N, c, out);
+	for (int i = 0; i < N; i++) {
+		double one = emeans_sq_dist(x + rows[i] * D, c, D);
+		CHECK(fabs(out[i] - one) <= 1e-12 * one, "row %d: %.17g, emeans_sq_dist %.17g", i, out[i], one);
+	}
+	emeans_sq_dist_gather(x, D, rows, 0, c, out); // nothing to do
+}
+
+// k-means++ computes the distances of a seeding pass in parts once n x d reaches two parts' work (2 x 4e6), and
+// sums them in row order: the same seeds and result, to the bit, on 1 and 4 threads. 8190 rows x d 1000 =
+// 8.19e6 is two parts' work, so 4 threads make two parts of 4095 rows (15 chunks of 256 and one of 255) where
+// 1 thread makes one of 8190 (31 chunks and one of 254): the last block is partial in both, 7 rows and 6.
+static void test_kmeans_plus_plus_threads(void) {
+	enum { N = 8190, D = 1000, K = 2 };
+	float *x = malloc((size_t)N * D * sizeof(float));
+	CHECK(x != NULL, "out of memory");
+	make_blobs(x, N, D);
+	emeans_params p;
+	emeans_default_params(&p);
+	p.kmeans_plus_plus = 1;
+	p.nepochs = 1;
+	static fit_result one, four;
+	CHECK(fit(x, N, D, K, &p, &one) == EMEANS_OK, "%s", one.err);
+	p.threads = 4;
+	CHECK(fit(x, N, D, K, &p, &four) == EMEANS_OK, "%s", four.err);
+	CHECK(memcmp(one.centroids, four.centroids, K * D * sizeof(float)) == 0, "centroids differ on 4 threads");
+	CHECK(memcmp(one.obj, four.obj, (size_t)one.out.recipe.n_passes * sizeof(double)) == 0, "objective differs");
+	free(x);
+}
+
 // A caller's allocator: emeans_fit takes its workspace from it, returns it, and passes its error on. The
 // allocator hands out garbage-filled memory, so the result matching calloc's shows the fit zeroes it.
 typedef struct {
@@ -1296,6 +1344,8 @@ int main(void) {
 	test_sphere();
 	test_sort_rows();
 	test_kmeans_plus_plus();
+	test_sq_dist_gather();
+	test_kmeans_plus_plus_threads();
 	test_normalize();
 	test_fit_spherical();
 	test_stream_matches_fit();

@@ -51,6 +51,10 @@ void emeans_kernel_nearest(const emeans_kernel *kn, const float *x, const int64_
 
 // Squared Euclidean distance and dot product of two d-vectors, in double.
 double emeans_sq_dist(const float *a, const float *b, int64_t d);
+// emeans_sq_dist(x + rows[i] * d, c, d) for each of the count rows into out[i], several rows at a time. Each
+// row's chain of operations is the one in emeans_sq_dist (the same bits, unless a compiler fuses the
+// multiply-adds differently), and the same whichever rows are computed together.
+void emeans_sq_dist_gather(const float *x, int64_t d, const int64_t *rows, int64_t count, const float *c, double *out);
 double emeans_dot(const float *a, const float *b, int64_t d);
 
 // dst = src / ||src||, scaled by the largest magnitude first so the norm cannot overflow; zero stays zero.

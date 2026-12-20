@@ -20,6 +20,39 @@ double emeans_sq_dist(const float *a, const float *b, int64_t d) {
 	return sum;
 }
 
+// Rows per block in emeans_sq_dist_gather: independent sums the core can keep in flight at once.
+#define SQ_DIST_BLOCK 8
+
+// emeans_sq_dist of SQ_DIST_BLOCK rows against c. Each row's sum is the same chain of operations as in
+// emeans_sq_dist, in the same order; only the rows are interleaved, so that one row's additions do not wait
+// for the last.
+static void sq_dist_block(const float *const *rows, int64_t d, const float *c, double *out) {
+	double sum[SQ_DIST_BLOCK] = {0};
+	for (int64_t t = 0; t < d; t++) {
+		double ct = (double)c[t];
+		for (int r = 0; r < SQ_DIST_BLOCK; r++) {
+			double diff = (double)rows[r][t] - ct;
+			sum[r] += diff * diff;
+		}
+	}
+	memcpy(out, sum, sizeof(sum));
+}
+
+// Every row goes through sq_dist_block, the last block filled up by repeating its last row, so a row's
+// distance does not depend on which rows it is computed with.
+void emeans_sq_dist_gather(const float *x, int64_t d, const int64_t *rows, int64_t count, const float *c, double *out) {
+	for (int64_t i = 0; i < count; i += SQ_DIST_BLOCK) {
+		const float *block[SQ_DIST_BLOCK];
+		double dist[SQ_DIST_BLOCK];
+		for (int r = 0; r < SQ_DIST_BLOCK; r++) {
+			block[r] = x + rows[i + r < count ? i + r : count - 1] * d;
+		}
+		sq_dist_block(block, d, c, dist);
+		int64_t m = count - i < SQ_DIST_BLOCK ? count - i : SQ_DIST_BLOCK;
+		memcpy(out + i, dist, (size_t)m * sizeof(double));
+	}
+}
+
 double emeans_dot(const float *a, const float *b, int64_t d) {
 	double sum = 0;
 	for (int64_t t = 0; t < d; t++) {

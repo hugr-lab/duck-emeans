@@ -35,9 +35,11 @@ typedef struct {
 	int64_t *pass_count;  // counts of the closing pass, k
 	int64_t *perm;        // the pass permutation, n; streaming: 0, 1, ..., B - 1
 	double *min_dist;     // k-means++: each row's squared distance to the nearest chosen centroid, n
+	double *seed_gap;     // k-means++: squared distance from the newest centroid to each chosen before it, k
 	float *rows;          // streaming: the rows of the batch being filled, B x d
 	donor_key *keys;      // k
 	int32_t *batch_label; // B
+	int32_t *nearest;     // k-means++: the chosen centroid each row is nearest to, n
 	int32_t *touched;     // clusters with n_j > 0 in the current batch, k
 	int32_t *targets;     // dead clusters at a revival, k
 	float *unit;          // spherical: the centroid directions, k x d
@@ -54,6 +56,7 @@ typedef struct {
 	int64_t scratch_floats; // per thread
 	int64_t perm_len;       // rows in ws.perm: n, or B when streaming
 	int64_t min_len;        // rows in ws.min_dist: n, or 0 when streaming
+	int64_t nearest_len;    // rows in ws.nearest: n with k-means++ seeding, else 0
 	int64_t row_floats;     // floats in ws.rows: 0, or B x d when streaming
 	const emeans_params *params;
 	int64_t rows_done;      // rows assigned so far, for the epoch of a frame
@@ -175,8 +178,8 @@ static int prepare(run_state *s, const emeans_params *p, char *err) {
 static double workspace_bytes(const run_state *s, int64_t b) {
 	double k = (double)s->k, kd = k * (double)s->d;
 	double scratch = (double)s->threads * (double)s->scratch_floats;
-	double per_row = 8.0 * ((double)s->perm_len + (double)s->min_len);
-	return 8.0 * (2.0 * kd + k + (double)b) + 8.0 * 2.0 * k + per_row + (double)sizeof(donor_key) * k +
+	double per_row = 8.0 * ((double)s->perm_len + (double)s->min_len) + 4.0 * (double)s->nearest_len;
+	return 8.0 * (2.0 * kd + 2.0 * k + (double)b) + 8.0 * 2.0 * k + per_row + (double)sizeof(donor_key) * k +
 	       4.0 * ((double)b + 2.0 * k) + 4.0 * (2.0 * kd + scratch + (double)s->row_floats) + 4.0 * (kd + k);
 }
 
@@ -229,8 +232,10 @@ static int workspace_alloc(run_state *s, int64_t b, char *err) {
 	ws->pass_count = carve(&cursor, k, sizeof(int64_t));
 	ws->perm = carve(&cursor, s->perm_len, sizeof(int64_t));
 	ws->min_dist = carve(&cursor, s->min_len, sizeof(double));
+	ws->seed_gap = carve(&cursor, k, sizeof(double));
 	ws->keys = carve(&cursor, k, sizeof(donor_key));
 	ws->batch_label = carve(&cursor, b, sizeof(int32_t));
+	ws->nearest = carve(&cursor, s->nearest_len, sizeof(int32_t));
 	ws->touched = carve(&cursor, k, sizeof(int32_t));
 	ws->targets = carve(&cursor, k, sizeof(int32_t));
 	ws->unit = carve(&cursor, k * d, sizeof(float));
@@ -280,23 +285,33 @@ static void assign_part(void *arg, int part, int parts) {
 	}
 }
 
-// As many threads as the batch has work for: at least WORK_PER_THREAD each, and at most s->threads.
-static int batch_parts(const run_state *s, int64_t count) {
-	double by_work = (double)count * (double)s->k * (double)s->d / WORK_PER_THREAD;
+// As many threads as `work` (multiply-adds) calls for: at least WORK_PER_THREAD each, and at most s->threads.
+static int parts_for(const run_state *s, double work) {
+	double by_work = work / WORK_PER_THREAD;
 	return by_work < (double)s->threads ? (by_work < 1 ? 1 : (int)by_work) : s->threads;
+}
+
+// A batch: count rows against k centroids.
+static int batch_parts(const run_state *s, int64_t count) {
+	return parts_for(s, (double)count * (double)s->k * (double)s->d);
+}
+
+// fn on `parts` parts: on the caller's scheduler when it gave one, else on threads of our own; one part runs
+// here.
+static void run_parts(const run_state *s, emeans_task_fn fn, void *arg, int parts) {
+	const emeans_params *p = s->params;
+	if (parts > 1 && p->parallel) {
+		p->parallel(p->parallel_ctx, fn, arg, parts);
+	} else if (parts > 1) {
+		emeans_parallel_for(fn, arg, parts);
+	} else {
+		fn(arg, 0, 1);
+	}
 }
 
 static void assign_batch(run_state *s, const int64_t *rows, int64_t count) {
 	batch_task t = {s, rows, count};
-	int parts = batch_parts(s, count);
-	const emeans_params *p = s->params;
-	if (parts > 1 && p->parallel) {
-		p->parallel(p->parallel_ctx, assign_part, &t, parts);
-	} else if (parts > 1) {
-		emeans_parallel_for(assign_part, &t, parts);
-	} else {
-		assign_part(&t, 0, 1);
-	}
+	run_parts(s, assign_part, &t, batch_parts(s, count));
 }
 
 static void add_row(double *sum, const float *row, int64_t d) {
@@ -571,13 +586,71 @@ static void copy_row(run_state *s, int64_t j, int64_t row) {
 	memcpy(s->out->centroids + j * s->d, s->x + row * s->d, (size_t)s->d * sizeof(float));
 }
 
-// Lowers each row's distance to the nearest chosen centroid with centroid j; returns the new total.
+// Rows per chunk of a seeding part: the rows that may come closer are gathered, through buffers on the stack.
+#define SEED_CHUNK 256
+
+// A row can only come closer to centroid j than to its nearest chosen centroid m if
+// |c_j - c_m| < 2 |x - c_m| (triangle inequality), that is seed_gap[m] < 4 min_dist. The margin covers the
+// rounding of both sides (relative 1e-14 at most for these double sums), so a row passed over is one whose
+// distance, computed, would not have been smaller: the seeds are those of computing every row.
+#define SEED_MARGIN (1.0 + 1e-6)
+
+typedef struct {
+	run_state *s;
+	int64_t j; // the centroid just chosen
+} seed_task;
+
+static int may_come_closer(const run_state *s, int64_t j, int64_t i) {
+	return j == 0 || s->ws.seed_gap[s->ws.nearest[i]] < 4.0 * SEED_MARGIN * s->ws.min_dist[i];
+}
+
+// Rows [lo, lo + count) that may come closer to centroid j: their distances lower min_dist (centroid 0 sets it).
+static void seed_chunk(run_state *s, int64_t j, int64_t lo, int64_t count) {
+	int64_t rows[SEED_CHUNK];
+	double dist[SEED_CHUNK];
+	int64_t m = 0;
+	for (int64_t i = lo; i < lo + count; i++) {
+		rows[m] = i;
+		m += may_come_closer(s, j, i);
+	}
+	emeans_sq_dist_gather(s->x, s->d, rows, m, s->out->centroids + j * s->d, dist);
+	for (int64_t q = 0; q < m; q++) {
+		int64_t i = rows[q];
+		if (j == 0 || dist[q] < s->ws.min_dist[i]) {
+			s->ws.min_dist[i] = dist[q];
+			s->ws.nearest[i] = (int32_t)j;
+		}
+	}
+}
+
+// The part's rows, a chunk at a time. Ranges are disjoint and the rest is only read, so parts can run
+// concurrently.
+static void seed_part(void *arg, int part, int parts) {
+	const seed_task *t = arg;
+	run_state *s = t->s;
+	int64_t hi = s->n * (part + 1) / parts;
+	for (int64_t lo = s->n * part / parts; lo < hi; lo += SEED_CHUNK) {
+		seed_chunk(s, t->j, lo, hi - lo < SEED_CHUNK ? hi - lo : SEED_CHUNK);
+	}
+}
+
+// The squared distances from centroid j to each centroid chosen before it.
+static void seed_gaps(run_state *s, int64_t j) {
+	const float *c = s->out->centroids;
+	for (int64_t m = 0; m < j; m++) {
+		s->ws.seed_gap[m] = emeans_sq_dist(c + j * s->d, c + m * s->d, s->d);
+	}
+}
+
+// Lowers each row's distance to the nearest chosen centroid with centroid j; returns the new total. The
+// distances are computed in parts, passing over rows that cannot come closer, and the total in row order on
+// this thread, so the draws do not depend on the number of threads.
 static double update_min_dist(run_state *s, int64_t j) {
-	const float *c = s->out->centroids + j * s->d;
+	seed_task t = {s, j};
+	seed_gaps(s, j);
+	run_parts(s, seed_part, &t, parts_for(s, (double)s->n * (double)s->d));
 	double total = 0;
 	for (int64_t i = 0; i < s->n; i++) {
-		double d = emeans_sq_dist(s->x + i * s->d, c, s->d);
-		s->ws.min_dist[i] = j == 0 || d < s->ws.min_dist[i] ? d : s->ws.min_dist[i];
 		total += s->ws.min_dist[i];
 	}
 	return total;
@@ -715,6 +788,7 @@ int emeans_fit(const float *x, int64_t n, int64_t d, int64_t k, const emeans_par
 	               .scratch_floats = emeans_kernel_scratch(d),
 	               .perm_len = n,
 	               .min_len = n,
+	               .nearest_len = p->kmeans_plus_plus && !p->init ? n : 0,
 	               .params = p,
 	               .out = out,
 	               .err = err};
