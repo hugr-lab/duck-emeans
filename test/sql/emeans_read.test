@@ -63,14 +63,13 @@ contains NaN or infinity
 # FLOAT, DOUBLE, INTEGER and DECIMAL lists of the same small integers read the same, so give the same fit:
 # every value is exact in each type, and a DECIMAL(9,2) of 4.00 is 400 / 100.
 statement ok
-CREATE MACRO fit(x) AS emeans(x, 2, 2, 7).centroids;
-
-statement ok
 CREATE TABLE small AS SELECT [[(i % 5), (i % 7), (i % 3)] FOR i IN range(40)] AS v;
 
+# (No macro: DuckDB 2.0.0 binds a macro's body at CREATE, with the parameter as ANY[], which emeans refuses.)
 query III
-SELECT fit(v::FLOAT[][]) = fit(v::DOUBLE[][]), fit(v::FLOAT[][]) = fit(v::INTEGER[][]),
-       fit(v::FLOAT[][]) = fit(v::DECIMAL(9,2)[][])
+SELECT emeans(v::FLOAT[][], 2, 2, 7).centroids = emeans(v::DOUBLE[][], 2, 2, 7).centroids,
+       emeans(v::FLOAT[][], 2, 2, 7).centroids = emeans(v::INTEGER[][], 2, 2, 7).centroids,
+       emeans(v::FLOAT[][], 2, 2, 7).centroids = emeans(v::DECIMAL(9,2)[][], 2, 2, 7).centroids
 FROM small
 ----
 true	true	true
