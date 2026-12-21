@@ -1,0 +1,23 @@
+# name: test/sql/emeans_sizes.test
+# description: sizes near the int64 limit, which emeans_recipe takes without data, do not overflow
+# group: [emeans]
+
+require emeans
+
+# n = k = d = 2^63 - 1, two epochs: two full passes of ceil(n / B) steps each. The sum used to wrap to -14
+# ((n + B - 1) / B overflowed). Whatever B the law picks, the count is 2 x ceil(n / B), and positive.
+query II
+SELECT r.total_steps = 2 * ((9223372036854775807 // r.batch_size) + (9223372036854775807 % r.batch_size <> 0)::BIGINT),
+       r.total_steps > 0
+FROM (SELECT emeans_recipe(9223372036854775807::BIGINT, 9223372036854775807::BIGINT, 9223372036854775807::BIGINT, 2.0) AS r)
+----
+true	true
+
+# At n = k = 2^63 - 1 and 10^6 epochs the batch law gives about 4e22 rows; it is rounded to 2^62, the largest
+# power of two in int64 (converting 4e22 to int64 was undefined), then capped. d = 2 picks the quality law, which
+# caps at n // 2 = 2^62 - 1; the throughput law caps at round_pow2(n / 2) = 2^62.
+query II
+SELECT emeans_recipe(9223372036854775807::BIGINT, 9223372036854775807::BIGINT, 2::BIGINT, 1e6).batch_size,
+       emeans_recipe(9223372036854775807::BIGINT, 9223372036854775807::BIGINT, 2::BIGINT, 1e6, 'throughput').batch_size
+----
+4611686018427387903	4611686018427387904

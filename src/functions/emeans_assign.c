@@ -44,8 +44,7 @@ static void prepared_free(prepared *pc) {
 
 // Fills ct and bias from pc->centroids (k x d), normalising the centroids first for inner product.
 static int prepare_kernel(prepared *pc, emeans_kernel *kn, char *err) {
-	if (emeans_buffer_reserve(&pc->ct, (size_t)(pc->k * pc->d), err) ||
-	    emeans_buffer_reserve(&pc->bias, (size_t)pc->k, err)) {
+	if (emeans_buffer_reserve(&pc->ct, pc->k, pc->d, err) || emeans_buffer_reserve(&pc->bias, pc->k, 1, err)) {
 		return 1;
 	}
 	emeans_kernel_init(kn, pc->ct.data, pc->bias.data, pc->k, pc->d, pc->inner_product);
@@ -85,7 +84,7 @@ static int row_centroids(duckdb_vector cents, idx_t row, assign_work *w, char *e
 	}
 	w->key = e;
 	w->have = 1;
-	return emeans_buffer_reserve(&w->scratch, (size_t)emeans_kernel_scratch(w->pc.d), err);
+	return emeans_buffer_reserve(&w->scratch, emeans_kernel_scratch(w->pc.d), 1, err);
 }
 
 static int assign_row(duckdb_data_chunk input, idx_t row, assign_work *w, int32_t *label, double *score,

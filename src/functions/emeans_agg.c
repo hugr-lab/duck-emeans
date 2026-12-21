@@ -111,7 +111,7 @@ static int set_args(agg_state *s, int64_t k, double nepochs, uint32_t seed, int 
 // no block yet), and the new block is pinned and on the list.
 static int grow(agg_state *s, int64_t need, pin_list *pins, char *err) {
 	int64_t cap = need > 2 * s->cap ? need : 2 * s->cap;
-	emeans_block *grown = emeans_block_alloc(pins->mem, (size_t)(cap * s->dim) * sizeof(double), err);
+	emeans_block *grown = emeans_array_block(pins->mem, cap, s->dim, sizeof(double), err);
 	if (!grown) {
 		return 1;
 	}
@@ -241,7 +241,7 @@ static int reserve_row(update_ctx *ctx, int64_t dim, char *err) {
 	if (dim <= ctx->row_cap) {
 		return 0;
 	}
-	double *grown = realloc(ctx->row, (size_t)dim * sizeof(double));
+	double *grown = emeans_array_realloc(ctx->row, dim, 1, sizeof(double));
 	if (!grown) {
 		return emeans_error(err, "out of memory");
 	}
@@ -327,7 +327,7 @@ static int reserve_parts(agg_state *s, int64_t need, char *err) {
 		return 0;
 	}
 	int64_t cap = need > 2 * s->parts_cap ? need : 2 * s->parts_cap;
-	agg_part *grown = realloc(s->parts, (size_t)cap * sizeof(agg_part));
+	agg_part *grown = emeans_array_realloc(s->parts, cap, 1, sizeof(agg_part));
 	if (!grown) {
 		return emeans_error(err, "out of memory");
 	}
@@ -443,7 +443,7 @@ static int to_matrix(agg_state *s, const layout *l, float *x, char *err) {
 // The centroids for output: [longitude, latitude] for geographic runs, (x, y) or the vector otherwise.
 static double *output_centroids(const agg_state *s, const layout *l, const float *c, int64_t *cols) {
 	*cols = s->geographic ? 2 : s->dim;
-	double *out = malloc((size_t)(s->k * *cols) * sizeof(double));
+	double *out = emeans_array_malloc(s->k, *cols, sizeof(double));
 	for (int64_t j = 0; out && j < s->k; j++) {
 		if (s->geographic) {
 			emeans_unit_to_lonlat(c + j * 3, &out[j * 2], &out[j * 2 + 1]);
@@ -482,15 +482,14 @@ typedef struct {
 } fit_buffers;
 
 static int alloc_fit(fit_buffers *b, const agg_state *s, int64_t dim, int64_t passes, emeans_mem *mem, char *err) {
-	size_t floats = (size_t)(s->n * dim);
-	b->x = emeans_block_alloc(mem, floats * sizeof(float), err);
-	b->tmp = b->x ? emeans_block_alloc(mem, floats * sizeof(float), err) : NULL;
-	b->labels = b->tmp ? emeans_block_alloc(mem, (size_t)s->n * sizeof(int32_t), err) : NULL;
+	b->x = emeans_array_block(mem, s->n, dim, sizeof(float), err);
+	b->tmp = b->x ? emeans_array_block(mem, s->n, dim, sizeof(float), err) : NULL;
+	b->labels = b->tmp ? emeans_array_block(mem, s->n, 1, sizeof(int32_t), err) : NULL;
 	if (!b->labels) {
 		return 1;
 	}
-	b->c = malloc((size_t)(s->k * dim) * sizeof(float));
-	b->obj = malloc((size_t)passes * sizeof(double));
+	b->c = emeans_array_malloc(s->k, dim, sizeof(float));
+	b->obj = emeans_array_malloc(passes, 1, sizeof(double));
 	return !b->c || !b->obj ? emeans_error(err, "out of memory") : 0;
 }
 
@@ -619,7 +618,7 @@ static void label_planar(const agg_state *s, const double *c, int32_t *labels) {
 
 // The same along the sphere, with the great-circle distance in double, for [longitude, latitude] centroids.
 static int label_geographic(const agg_state *s, const double *c, int32_t *labels, char *err) {
-	double *q = malloc((size_t)(3 * s->k) * sizeof(double));
+	double *q = emeans_array_malloc(s->k, 3, sizeof(double));
 	if (!q) {
 		return emeans_error(err, "out of memory");
 	}
@@ -648,8 +647,9 @@ typedef struct {
 
 static int label_vectors(const agg_state *s, const float *c, int32_t *labels, char *err) {
 	int64_t d = s->dim;
-	kernel_buffers kb = {malloc((size_t)(s->k * d) * sizeof(float)), malloc((size_t)s->k * sizeof(float)),
-	                     malloc((size_t)emeans_kernel_scratch(d) * sizeof(float)), malloc((size_t)d * sizeof(float))};
+	kernel_buffers kb = {emeans_array_malloc(s->k, d, sizeof(float)), emeans_array_malloc(s->k, 1, sizeof(float)),
+	                     emeans_array_malloc(emeans_kernel_scratch(d), 1, sizeof(float)),
+	                     emeans_array_malloc(d, 1, sizeof(float))};
 	int rc = !kb.ct || !kb.bias || !kb.scratch || !kb.x ? emeans_error(err, "out of memory") : 0;
 	if (rc == 0) {
 		emeans_kernel kn;

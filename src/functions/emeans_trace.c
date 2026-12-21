@@ -174,7 +174,7 @@ static int grow_frames(trace_log *t) {
 		return 0;
 	}
 	int64_t cap = t->cap ? 2 * t->cap : 64;
-	trace_frame *grown = realloc(t->frames, (size_t)cap * sizeof(trace_frame));
+	trace_frame *grown = emeans_array_realloc(t->frames, cap, 1, sizeof(trace_frame));
 	if (!grown) {
 		return 1;
 	}
@@ -195,13 +195,12 @@ static void score_frame(trace_log *t, trace_frame *f) {
 
 static void on_frame(void *ctx, const emeans_frame *frame) {
 	trace_log *t = ctx;
-	size_t kd = (size_t)(t->k * t->d);
-	float *copy = t->failed || grow_frames(t) ? NULL : malloc(kd * sizeof(float));
+	float *copy = t->failed || grow_frames(t) ? NULL : emeans_array_malloc(t->k, t->d, sizeof(float));
 	if (!copy) {
 		t->failed = 1;
 		return;
 	}
-	memcpy(copy, frame->centroids, kd * sizeof(float));
+	memcpy(copy, frame->centroids, (size_t)(t->k * t->d) * sizeof(float)); // fits: allocated above
 	trace_frame *f = &t->frames[t->count++];
 	*f = (trace_frame) {frame->epoch, frame->step, 0, 0, copy};
 	score_frame(t, f);
@@ -210,10 +209,10 @@ static void on_frame(void *ctx, const emeans_frame *frame) {
 static int log_init(trace_log *t) {
 	int64_t row_cap = t->n > t->n_test ? t->n : t->n_test;
 	row_cap = row_cap < SCORE_ROWS ? SCORE_ROWS : row_cap;
-	t->ct = malloc((size_t)(t->k * t->d) * sizeof(float));
-	t->bias = malloc((size_t)t->k * sizeof(float));
-	t->scratch = malloc((size_t)emeans_kernel_scratch(t->d) * sizeof(float));
-	t->rows = malloc((size_t)row_cap * sizeof(int64_t));
+	t->ct = emeans_array_malloc(t->k, t->d, sizeof(float));
+	t->bias = emeans_array_malloc(t->k, 1, sizeof(float));
+	t->scratch = emeans_array_malloc(emeans_kernel_scratch(t->d), 1, sizeof(float));
+	t->rows = emeans_array_malloc(row_cap, 1, sizeof(int64_t));
 	t->labels = malloc((size_t)SCORE_ROWS * sizeof(int32_t));
 	emeans_kernel_init(&t->kn, t->ct, t->bias, t->k, t->d, 0);
 	return !t->ct || !t->bias || !t->scratch || !t->rows || !t->labels;
@@ -317,9 +316,9 @@ static int run_trace(trace_args *a, trace_log *t, emeans_recipe *recipe, char *e
 	a->p.on_frame = on_frame;
 	a->p.frame_ctx = t;
 	a->p.frame_every = frame_every(recipe, t->n, a->frames_per_epoch);
-	float *centroids = malloc((size_t)(a->k * t->d) * sizeof(float));
-	int32_t *labels = malloc((size_t)t->n * sizeof(int32_t));
-	double *obj = malloc((size_t)recipe->n_passes * sizeof(double));
+	float *centroids = emeans_array_malloc(a->k, t->d, sizeof(float));
+	int32_t *labels = emeans_array_malloc(t->n, 1, sizeof(int32_t));
+	double *obj = emeans_array_malloc(recipe->n_passes, 1, sizeof(double));
 	emeans_output out = {centroids, labels, obj, 0, *recipe};
 	int rc = !centroids || !labels || !obj ? emeans_error(err, "out of memory")
 	                                       : emeans_fit(t->train, t->n, t->d, a->k, &a->p, &out, err) != EMEANS_OK;

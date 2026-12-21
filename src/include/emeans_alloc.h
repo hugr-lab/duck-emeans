@@ -7,6 +7,7 @@
 // state, and it exists only in those single-threaded test builds.
 
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 
 #ifdef EMEANS_FAULT_INJECTION
@@ -30,4 +31,23 @@ static inline void *emeans_calloc(size_t count, size_t size) {
 
 static inline void *emeans_realloc(void *ptr, size_t size) {
 	return emeans_alloc_fails() ? NULL : realloc(ptr, size);
+}
+
+// The bytes of an array of a x b elements of `size` bytes, into *bytes. Returns 0, or 1 when a count is negative
+// or the product does not fit in size_t, where it would wrap to a small number and an allocation of that size
+// would be overrun. size_t is 32 bits in the WASM build, so there the limit is 4 GiB.
+static inline int emeans_array_bytes(int64_t a, int64_t b, size_t size, size_t *bytes) {
+	if (a < 0 || b < 0) {
+		return 1;
+	}
+	uint64_t ua = (uint64_t)a, ub = (uint64_t)b;
+	if (ub && ua > SIZE_MAX / ub) {
+		return 1;
+	}
+	size_t count = (size_t)(ua * ub);
+	if (size && count > SIZE_MAX / size) {
+		return 1;
+	}
+	*bytes = count * size;
+	return 0;
 }

@@ -198,9 +198,9 @@ typedef struct {
 } result_buffers;
 
 static int alloc_result(result_buffers *r, int64_t n, int64_t d, int64_t k, int64_t passes, char *err) {
-	r->centroids = malloc((size_t)(k * d) * sizeof(float));
-	r->labels = malloc((size_t)n * sizeof(int32_t));
-	r->obj = malloc((size_t)passes * sizeof(double));
+	r->centroids = emeans_array_malloc(k, d, sizeof(float));
+	r->labels = emeans_array_malloc(n, 1, sizeof(int32_t));
+	r->obj = emeans_array_malloc(passes, 1, sizeof(double));
 	if (!r->centroids || !r->labels || !r->obj) {
 		return emeans_error(err, "out of memory");
 	}

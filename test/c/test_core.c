@@ -4,6 +4,7 @@
 
 #include "assign.h"
 #include "emeans.h"
+#include "emeans_alloc.h"
 #include "geo.h"
 #include "parallel.h"
 #include "recipe.h"
@@ -33,6 +34,49 @@ long emeans_fail_countdown = 0;
 
 #define CHECK_NEAR(a, b, tol) CHECK(fabs((a) - (b)) <= (tol), "%s = %.12g, expected %.12g", #a, (double)(a), (double)(b))
 
+// emeans_array_bytes: a x b x size when it fits in size_t, an error when it would wrap or a count is negative.
+static void test_array_bytes(void) {
+	size_t bytes = 1;
+	CHECK(emeans_array_bytes(3, 5, 8, &bytes) == 0 && bytes == 120, "3 x 5 x 8 = %zu", bytes);
+	CHECK(emeans_array_bytes(0, 5, 8, &bytes) == 0 && bytes == 0, "an empty array");
+	CHECK(emeans_array_bytes(5, 0, 8, &bytes) == 0 && bytes == 0, "no columns");
+	CHECK(emeans_array_bytes(-1, 5, 8, &bytes) == 1 && emeans_array_bytes(5, -1, 8, &bytes) == 1, "negative counts");
+	// The largest products that fit: SIZE_MAX / 3 bytes (or INT64_MAX, if size_t is wider than int64).
+	const int64_t third = (int64_t)(SIZE_MAX / 3 > INT64_MAX ? INT64_MAX : SIZE_MAX / 3);
+	CHECK(emeans_array_bytes(third, 1, 1, &bytes) == 0 && bytes == (size_t)third, "a large count of bytes");
+	CHECK(emeans_array_bytes(INT64_MAX, INT64_MAX, 1, &bytes) == 1, "a x b wraps");
+	// count x size wraps: 2^61 doubles are 2^64 bytes (and 2^61 elements do not fit a 32-bit size_t at all).
+	CHECK(emeans_array_bytes((int64_t)1 << 61, 1, 8, &bytes) == 1, "x size wraps");
+	CHECK(emeans_array_bytes((int64_t)1 << 30, 1, 8, &bytes) == (SIZE_MAX < UINT64_MAX), "8 GiB: fits only in 64 bits");
+	CHECK(emeans_array_bytes(1, 1, 0, &bytes) == 0 && bytes == 0, "zero-size elements");
+}
+
+// Sizes near INT64_MAX, which emeans_recipe takes from SQL without data: no int64 overflow.
+static void test_recipe_extremes(void) {
+	emeans_recipe r;
+	char err[EMEANS_ERR_LEN];
+	// n = k = d = 2^63 - 1, two epochs: two full passes of ceil(n / B) steps each. (n + B - 1) / B used to wrap
+	// to a negative count.
+	CHECK(emeans_resolve_recipe(INT64_MAX, INT64_MAX, INT64_MAX, 2.0, EMEANS_LAW_THROUGHPUT, 0, 0, &r, err) == 0, "%s",
+	      err);
+	int64_t full = INT64_MAX / r.batch_size + (INT64_MAX % r.batch_size != 0);
+	CHECK(r.total_steps == 2 * full && r.total_steps > 0, "total_steps %lld, expected 2 x %lld",
+	      (long long)r.total_steps, (long long)full);
+	// 10^6 epochs of n = 2^63 - 1 rows in batches of one: 10^6 x (2^63 - 1) steps do not fit in int64.
+	CHECK(emeans_resolve_recipe(INT64_MAX, 2, 2, 1e6, EMEANS_LAW_THROUGHPUT, 1, 0, &r, err) == 1 &&
+	          strstr(err, "more than 2^63 - 1 steps") != NULL,
+	      "%s", err);
+	// The largest schedule that fits: (2^63 - 1) / 10^6 rows, 10^6 epochs, batches of one.
+	const int64_t rows = INT64_MAX / 1000000;
+	CHECK(emeans_resolve_recipe(rows, 2, 2, 1e6, EMEANS_LAW_THROUGHPUT, 1, 0, &r, err) == 0 &&
+	          r.total_steps == rows * 1000000,
+	      "%s", err);
+	// The batch law at n = k = 2^63 - 1 and 10^6 epochs is about 4e22 rows: rounded to 2^62, then capped to n / 2.
+	CHECK(emeans_resolve_recipe(INT64_MAX, INT64_MAX, 2, 1e6, EMEANS_LAW_THROUGHPUT, 0, 0, &r, err) == 0 &&
+	          r.batch_size == (INT64_C(1) << 62),
+	      "batch %lld", (long long)r.batch_size);
+}
+
 static void test_round_pow2(void) {
 	// Geometric nearest: for 3, 3/2 = 1.5 is not below 4/3 = 1.33, so 4; for 5, 5/4 = 1.25 is below 8/5 = 1.6, so 4;
 	// for 6, 6/4 = 1.5 is not below 8/6 = 1.33, so 8. 4*sqrt(2) is the tie, which rounds up.
@@ -46,6 +90,9 @@ static void test_round_pow2(void) {
 	// 1024 * sqrt(2) = 1448.15: 1448 rounds down, 1449 up.
 	CHECK(emeans_round_pow2(1448) == 1024, "1448");
 	CHECK(emeans_round_pow2(1449) == 2048, "1449");
+	// 2^63 does not fit in int64: anything from 2^62 up rounds to 2^62 (a recipe at n near INT64_MAX gets there).
+	CHECK(emeans_round_pow2(0x1p62) == (INT64_C(1) << 62), "2^62");
+	CHECK(emeans_round_pow2(1e30) == (INT64_C(1) << 62), "1e30");
 }
 
 static void test_passes(void) {
@@ -1317,7 +1364,9 @@ static void test_backend_failure(void) {
 }
 
 int main(void) {
+	test_array_bytes();
 	test_round_pow2();
+	test_recipe_extremes();
 	test_passes();
 	test_schedule();
 	test_law_names();
