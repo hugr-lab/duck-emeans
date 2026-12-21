@@ -46,6 +46,22 @@ int emeans_read_matrix(duckdb_vector outer, idx_t row, const char *what, emeans_
 // One LIST(T) vector at row `row`, as d floats in buf.
 int emeans_read_vector(duckdb_vector vec, idx_t row, emeans_buffer *buf, int64_t *d, char *err);
 
+// A LIST(T) vector's accessors, looked up once for a chunk instead of once per row: the list entries, both
+// validity masks, the elements and how they are stored. Valid while the vector is not changed.
+typedef struct {
+	const duckdb_list_entry *entries;
+	uint64_t *validity;       // the lists' (NULL: all valid)
+	const void *data;         // the elements
+	uint64_t *child_validity; // the elements' (NULL: all valid)
+	duckdb_type type;         // the elements' physical type
+	double divisor;           // DECIMAL: 10^scale, otherwise 1
+} emeans_list_reader;
+
+void emeans_list_reader_init(emeans_list_reader *r, duckdb_vector list_vec);
+bool emeans_list_reader_valid(const emeans_list_reader *r, idx_t row);
+// emeans_read_vector through a reader.
+int emeans_list_reader_vector(const emeans_list_reader *r, idx_t row, emeans_buffer *buf, int64_t *d, char *err);
+
 // Makes room for count more elements in the list vector's child, points row at them and returns where they
 // start. The child's buffers may move: fetch their pointers afterwards. Returns 0, or 1 with err.
 int emeans_list_append(duckdb_vector out, idx_t row, idx_t count, idx_t *start, char *err);

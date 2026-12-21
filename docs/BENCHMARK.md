@@ -85,6 +85,37 @@ row: 8 s for the same 100,000 rows.
 What the extension does better already: no data leaves DuckDB, the vectors can be any list or array
 column, and many small clusterings in one query (`GROUP BY`) run in parallel across DuckDB's threads.
 
+## Reading the input and combining (`emeans()`, `emeans_agg`)
+
+Before these changes the profile gave reading the input lists about 2% of `emeans()` at n = 1,000,000,
+d = 128 and less for `emeans_agg`, so the gain in time is small; the gain in memory is not:
+
+- the list reader looks up the child vector, its validity and the element type once per call (once per chunk
+  in the aggregate, with the k, nepochs and seed columns), finds NULL elements a 64-bit word at a time, and
+  copies FLOAT lists with memcpy and DOUBLE lists in one loop;
+- `emeans_agg`'s Combine hands the source state's blocks to the target instead of copying its points, and
+  finalize reads each block once into the float32 matrix. Before, every point was copied into the target
+  at least once more, and a growing block was held twice over; DuckDB combines even a one-thread aggregate's
+  local state into the global one, so this applied on any number of threads.
+
+Measured on 20 December 2026 on the Apple M5 Pro, DuckDB 2.0.1, as in the table above (k = 256, median of 3,
+fresh processes, builds alternating, load average below 9), main at b61b413 against this change:
+
+| call | n × d | threads | before | after | peak RSS before | after |
+|---|---|---:|---:|---:|---:|---:|
+| `emeans_agg`, FLOAT[] | 1,000,000 × 16 | 1 | 3.58 s | 3.49 s | 0.51 GB | 0.39 GB |
+| `emeans_agg`, FLOAT[] | 1,000,000 × 16 | 18 | 1.15 s | 1.12 s | 0.61 GB | 0.46 GB |
+| `emeans_agg`, FLOAT[] | 1,000,000 × 128 | 18 | 4.33 s | 4.07 s | 4.58 GB | 3.21 GB |
+| `emeans_agg`, FLOAT[128] | 1,000,000 × 128 | 18 | 4.43 s | 4.54 s | 4.58 GB | 3.21 GB |
+| `emeans()`, FLOAT[] | 1,000,000 × 128 | 1 | 4.35 s | 4.17 s | 2.36 GB | 2.36 GB |
+| `emeans()`, FLOAT[] | 1,000,000 × 128 | 18 | 1.46 s | 1.28 s | 2.37 GB | 2.37 GB |
+| `emeans()`, FLOAT[128] | 1,000,000 × 128 | 18 | 1.47 s | 1.36 s | 1.89 GB | 1.89 GB |
+
+The FLOAT[128] aggregate at 18 threads is within its runs' spread (4.40 to 4.80 s). A FLOAT[d] column
+reaches the C code through DuckDB's cast to FLOAT[] (`ArrayToList`), which these changes do not touch.
+Results are the same to the byte. `SET preserve_insertion_order = false` made no difference to time or
+peak memory for `emeans_agg` (a single aggregate row keeps no order).
+
 ## k-means++ seeding (`emeans_agg`, `emeans_cluster_id`)
 
 The aggregate and the window function start from k-means++ seeds, which take one pass over the rows per
@@ -129,3 +160,6 @@ through BLAS), which changes the seeds.
 
 - 2026-12-20, k-means++ seeding in parts, 8 rows at a time, triangle-inequality skip: `emeans_agg`
   1,000,000 × 128, k = 256, 18 threads 17.7 s → 4.25 s (table above). Same results to the bit.
+- 2026-12-20, list reader looked up once per chunk, Combine without copying: `emeans_agg` 1,000,000 × 128,
+  18 threads, peak RSS 4.58 → 3.21 GB, time within noise; `emeans()` 1.46 → 1.28 s (table above). Same
+  results to the byte.
