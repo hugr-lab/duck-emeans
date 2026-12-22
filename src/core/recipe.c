@@ -27,6 +27,10 @@ int64_t emeans_round_pow2(double value) {
 	if (value <= 1) {
 		return 1;
 	}
+	// 2^63 does not fit in int64, so 2^62 is the largest answer; a batch is capped to the rows anyway.
+	if (value >= 0x1p62) {
+		return INT64_C(1) << 62;
+	}
 	double low = exp2(floor(log2(value)));
 	double high = 2 * low;
 	return (int64_t)(value / low < high / value ? low : high);
@@ -91,13 +95,22 @@ double emeans_total_rows(int64_t n, double nepochs) {
 	return rows;
 }
 
+// ceil(a / b) for a >= 0 and b >= 1, without the overflow of (a + b - 1) / b near INT64_MAX.
+static int64_t ceil_div(int64_t a, int64_t b) {
+	return a / b + (a % b != 0);
+}
+
 // Closed form of the sum over the pass schedule, so a large nepochs costs nothing here: whole - 1 full
-// passes plus the closing one, and the rounded fraction if any; below one pass only the fraction.
+// passes plus the closing one, and the rounded fraction if any; below one pass only the fraction. -1 when the
+// count does not fit in int64 (only emeans_recipe's arguments, which need no data, get there).
 static int64_t total_steps(int64_t n, double nepochs, int64_t batch_size) {
 	int64_t whole = (int64_t)floor(nepochs);
-	int64_t full = (n + batch_size - 1) / batch_size;
-	int64_t partial = (fractional_rows(n, nepochs) + batch_size - 1) / batch_size;
-	return whole == 0 ? partial : whole * full + partial;
+	int64_t full = ceil_div(n, batch_size);
+	int64_t partial = ceil_div(fractional_rows(n, nepochs), batch_size);
+	if (whole == 0) {
+		return partial;
+	}
+	return full > (INT64_MAX - partial) / whole ? -1 : whole * full + partial;
 }
 
 double emeans_scheduled_alpha(double alpha0, int64_t step, int64_t total_steps) {
@@ -190,6 +203,9 @@ int emeans_resolve_recipe(int64_t n, int64_t k, int64_t d, double nepochs, emean
 	resolve_sizes(n, k, d, nepochs, law, batch_size, alpha0, out);
 	out->n_passes = emeans_n_passes(n, nepochs);
 	out->total_steps = total_steps(n, nepochs, out->batch_size);
+	if (out->total_steps < 0) {
+		return emeans_error(err, "the schedule has more than 2^63 - 1 steps: n x nepochs / batch_size is too large");
+	}
 	out->unused_threshold = d <= NO_REVIVAL_MAX_D ? 0.0 : UNUSED_THRESHOLD;
 	return 0;
 }

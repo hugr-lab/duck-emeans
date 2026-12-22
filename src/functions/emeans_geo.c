@@ -26,7 +26,7 @@ static int grow(centroid_list *c, int64_t k, char *err) {
 	if (k <= c->cap) {
 		return 0;
 	}
-	double *xy = realloc(c->xy, (size_t)(2 * k) * sizeof(double));
+	double *xy = emeans_array_realloc(c->xy, k, 2, sizeof(double));
 	if (!xy) {
 		return emeans_error(err, "out of memory");
 	}

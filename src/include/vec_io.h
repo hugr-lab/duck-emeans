@@ -23,8 +23,16 @@ typedef struct {
 // A buffer for a whole input matrix, in a block from mem. {NULL, 0} is a heap buffer, for small things.
 emeans_buffer emeans_managed_buffer(emeans_mem *mem);
 
-// Grows b to hold at least count floats, keeping its contents. Returns 0, or 1 with a message in err.
-int emeans_buffer_reserve(emeans_buffer *b, size_t count, char *err);
+// Grows b to hold at least rows x cols floats, keeping its contents. Returns 0, or 1 with a message in err, also
+// when rows x cols floats do not fit in size_t.
+int emeans_buffer_reserve(emeans_buffer *b, int64_t rows, int64_t cols, char *err);
+
+// Allocations of a x b elements of `size` bytes, checked with emeans_array_bytes: a size that does not fit in
+// size_t (it would wrap, and the array be overrun) fails as running out of memory does. The malloc and realloc
+// forms return NULL; the block form NULL with a message in err.
+void *emeans_array_malloc(int64_t a, int64_t b, size_t size);
+void *emeans_array_realloc(void *p, int64_t a, int64_t b, size_t size);
+emeans_block *emeans_array_block(emeans_mem *mem, int64_t a, int64_t b, size_t size, char *err);
 void emeans_buffer_free(emeans_buffer *b);
 
 bool emeans_row_is_valid(duckdb_vector vec, idx_t row);

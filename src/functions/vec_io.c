@@ -1,5 +1,6 @@
 #include "vec_io.h"
 
+#include "emeans_alloc.h"
 #include "recipe.h"
 
 #include <math.h>
@@ -22,6 +23,26 @@ void emeans_buffer_free(emeans_buffer *b) {
 	b->cap = 0;
 }
 
+void *emeans_array_malloc(int64_t a, int64_t b, size_t size) {
+	size_t bytes;
+	return emeans_array_bytes(a, b, size, &bytes) ? NULL : malloc(bytes);
+}
+
+void *emeans_array_realloc(void *p, int64_t a, int64_t b, size_t size) {
+	size_t bytes;
+	return emeans_array_bytes(a, b, size, &bytes) ? NULL : realloc(p, bytes);
+}
+
+emeans_block *emeans_array_block(emeans_mem *mem, int64_t a, int64_t b, size_t size, char *err) {
+	size_t bytes;
+	if (emeans_array_bytes(a, b, size, &bytes)) {
+		emeans_error(err, "out of memory: the size does not fit in size_t");
+		return NULL;
+	}
+	return emeans_block_alloc(mem, bytes, err);
+}
+
+// count floats fit in size_t (emeans_buffer_reserve checked).
 static int reserve_block(emeans_buffer *b, size_t count, char *err) {
 	emeans_block *grown = emeans_block_alloc(b->mem, count * sizeof(float), err);
 	if (!grown) {
@@ -38,7 +59,12 @@ static int reserve_block(emeans_buffer *b, size_t count, char *err) {
 	return 0;
 }
 
-int emeans_buffer_reserve(emeans_buffer *b, size_t count, char *err) {
+int emeans_buffer_reserve(emeans_buffer *b, int64_t rows, int64_t cols, char *err) {
+	size_t bytes;
+	if (emeans_array_bytes(rows, cols, sizeof(float), &bytes)) {
+		return emeans_error(err, "out of memory: the size does not fit in size_t");
+	}
+	size_t count = bytes / sizeof(float);
 	if (count <= b->cap) {
 		return 0;
 	}
@@ -268,7 +294,7 @@ int emeans_read_matrix(duckdb_vector outer, idx_t row, const char *what, emeans_
 	}
 	emeans_list_reader r;
 	emeans_list_reader_init(&r, duckdb_list_vector_get_child(outer));
-	if (first_length(&r, e.offset, what, d, err) || emeans_buffer_reserve(buf, (size_t)(*n * *d), err)) {
+	if (first_length(&r, e.offset, what, d, err) || emeans_buffer_reserve(buf, *n, *d, err)) {
 		return 1;
 	}
 	for (int64_t i = 0; i < *n; i++) {
@@ -284,7 +310,7 @@ int emeans_list_reader_vector(const emeans_list_reader *r, idx_t row, emeans_buf
 	if (*d == 0) {
 		return emeans_error(err, "the vector is empty");
 	}
-	if (emeans_buffer_reserve(buf, (size_t)*d, err)) {
+	if (emeans_buffer_reserve(buf, *d, 1, err)) {
 		return 1;
 	}
 	return read_one(r, row, *d, buf->data, 1, err);
