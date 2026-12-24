@@ -121,7 +121,7 @@ emeans_agg_context FitContext(ClientContext &client) {
 	emeans_settings settings;
 	emeans_settings_read(reinterpret_cast<duckdb_client_context>(&wrapper), &settings);
 	return {reinterpret_cast<emeans_mem *>(&BufferManager::GetBufferManager(client)), settings.query,
-	        settings.max_work, settings.threads};
+	        settings.max_work, settings.threads, 1};
 }
 
 void FitPartition(ClusterIdGlobalState &gstate, idx_t begin, idx_t end, PartitionLabels &out) {
@@ -199,8 +199,16 @@ void Evaluate(ExecutionContext &, DataChunk &, DataChunk &bounds, Vector &result
 	auto partition_end = FlatVector::GetData<const idx_t>(bounds.data[PARTITION_END]);
 	auto rdata = FlatVector::GetDataMutable<int32_t>(result);
 	auto &rmask = FlatVector::ValidityMutable(result);
+	// A chunk's rows nearly always share a partition: look its labels up once while they do, not once per row (each
+	// lookup takes the global lock and the partition's).
+	PartitionLabels *labels = nullptr;
+	idx_t labels_begin = 0;
 	for (idx_t i = 0; i < bounds.size(); i++, row_idx++) {
-		const int32_t label = Labels(gstate, partition_begin[i], partition_end[i]).labels[row_idx - partition_begin[i]];
+		if (!labels || partition_begin[i] != labels_begin) {
+			labels_begin = partition_begin[i];
+			labels = &Labels(gstate, labels_begin, partition_end[i]);
+		}
+		const int32_t label = labels->labels[row_idx - labels_begin];
 		rdata[i] = label;
 		if (label == 0) {
 			rmask.SetInvalid(i);
