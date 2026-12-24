@@ -55,6 +55,18 @@ extern "C" void emeans_block_unpin(emeans_block *b) {
 	b->pin.Destroy();
 }
 
+// The buffer manager's Pin is thread safe; b's own pin is not touched.
+extern "C" int emeans_block_read(const emeans_block *b, emeans_read_fn fn, void *arg, char *err) {
+	try {
+		auto block = b->block;
+		auto pin = b->manager.Pin(block);
+		return fn(pin.Ptr(), arg);
+	} catch (std::exception &e) {
+		set_error(err, e);
+		return 1;
+	}
+}
+
 extern "C" void emeans_block_free(emeans_block *b) {
 	delete b;
 }

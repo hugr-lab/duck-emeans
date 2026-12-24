@@ -322,22 +322,6 @@ int emeans_agg_update(duckdb_data_chunk input, void **states, const emeans_agg_c
 	return rc;
 }
 
-// Calls fn on each block of s's points in turn: the own block (pinned by the caller), then each part, pinned
-// while fn reads it.
-typedef void (*rows_fn)(const agg_state *s, const double *rows, int64_t n, void *arg);
-
-static int each_block(agg_state *s, rows_fn fn, void *arg, char *err) {
-	fn(s, s->rows, s->own, arg);
-	for (int64_t p = 0; p < s->n_parts; p++) {
-		if (emeans_block_pin(s->parts[p].block, err)) {
-			return 1;
-		}
-		fn(s, emeans_block_data(s->parts[p].block), s->parts[p].n, arg);
-		emeans_block_unpin(s->parts[p].block);
-	}
-	return 0;
-}
-
 // Room for `need` parts on s.
 static int reserve_parts(agg_state *s, int64_t need, char *err) {
 	if (need <= s->parts_cap) {
@@ -368,21 +352,31 @@ static void move_parts(agg_state *src, agg_state *dst) {
 
 typedef struct {
 	agg_state *dst;
+	int64_t n, dim; // of the block being copied
 	pin_list *pins;
 	char *err;
-	int rc;
 } copy_ctx;
 
-static void copy_block(const agg_state *src, const double *rows, int64_t n, void *arg) {
+static int copy_rows(const void *rows, void *arg) {
 	copy_ctx *c = arg;
-	c->rc = c->rc || (n > 0 && append_rows(c->dst, rows, n, src->dim, c->pins, c->err));
+	return append_rows(c->dst, rows, c->n, c->dim, c->pins, c->err);
 }
 
-// The source's points copied onto the target's own block, the source left as it was: a window's segment tree
-// combines the same states into many frames (AggregateCombineType::PRESERVE_INPUT).
-static int copy_points(agg_state *src, agg_state *dst, pin_list *pins, char *err) {
-	copy_ctx c = {dst, pins, err, 0};
-	return pin_state(src, pins, err) || each_block(src, copy_block, &c, err) || c.rc;
+static int copy_block(const emeans_block *block, int64_t n, copy_ctx *c) {
+	c->n = n;
+	return n > 0 && emeans_block_read(block, copy_rows, c, c->err);
+}
+
+// The source's points copied onto the target's own block. The source is only read, never pinned in place: a
+// window's segment tree combines the same states into many frames (AggregateCombineType::PRESERVE_INPUT), on
+// several threads at once.
+static int copy_points(const agg_state *src, agg_state *dst, pin_list *pins, char *err) {
+	copy_ctx c = {dst, 0, src->dim, pins, err};
+	int rc = copy_block(src->block, src->own, &c);
+	for (int64_t p = 0; rc == 0 && p < src->n_parts; p++) {
+		rc = copy_block(src->parts[p].block, src->parts[p].n, &c);
+	}
+	return rc;
 }
 
 // The source's points become the target's. Destructive (DuckDB's hash and ungrouped aggregates): in O(1) of the
@@ -403,7 +397,7 @@ static int combine_one(agg_state *src, agg_state *dst, int destructive, pin_list
 
 int emeans_agg_combine(void **sources, void **targets, idx_t count, int destructive, const emeans_agg_context *c,
                        char *err) {
-	agg_state *pinned[2];
+	agg_state *pinned[1]; // the target, when copying
 	pin_list pins = {c->mem, pinned, 0};
 	int rc = 0;
 	for (idx_t i = 0; rc == 0 && i < count; i++) {
@@ -425,6 +419,22 @@ typedef struct {
 	double origin[2]; // planar points: subtracted before, added back after
 	int planar;
 } layout;
+
+// Calls fn on each block of s's points in turn: the own block (pinned by the caller), then each part, pinned
+// while fn reads it.
+typedef void (*rows_fn)(const agg_state *s, const double *rows, int64_t n, void *arg);
+
+static int each_block(agg_state *s, rows_fn fn, void *arg, char *err) {
+	fn(s, s->rows, s->own, arg);
+	for (int64_t p = 0; p < s->n_parts; p++) {
+		if (emeans_block_pin(s->parts[p].block, err)) {
+			return 1;
+		}
+		fn(s, emeans_block_data(s->parts[p].block), s->parts[p].n, arg);
+		emeans_block_unpin(s->parts[p].block);
+	}
+	return 0;
+}
 
 static void lower_origin(const agg_state *s, const double *rows, int64_t n, void *arg) {
 	layout *l = arg;
