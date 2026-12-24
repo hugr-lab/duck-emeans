@@ -40,9 +40,12 @@ batch is split only when it has at least 4 million units of work (rows × k × d
 small calls of a `GROUP BY` stay on one thread each and do not oversubscribe the cores. The result is the
 same bits on any number of threads.
 
-`emeans_cluster_id` splits its fit and its labelling on threads it starts itself, not on DuckDB's scheduler:
-DuckDB's workers with rows of the partition are waiting for the fit, so they could not run its tasks.
-Partitions fitted at the same time share `emeans_threads` between them, so together they stay within it.
+`emeans_cluster_id` splits its fit (seeding included) and its labelling on threads it starts itself, not on
+DuckDB's scheduler: DuckDB's workers with rows of the partition are waiting for the fit, so they could not run its
+tasks. A fit that starts while other partitions of the same window hash group are being fitted takes
+`emeans_threads` divided by the fits then running, at least one thread. That reduces oversubscription with
+`PARTITION BY`, but it is not a bound: a fit keeps its share as others start and end, and partitions in
+different hash groups do not count each other.
 
 ## Interrupts and time limits
 
