@@ -1,0 +1,41 @@
+# name: test/sql/emeans_agg_window_frame.test
+# description: emeans_agg over a moving window frame: each frame clusters exactly its rows, though DuckDB's segment tree combines the same states into many frames
+# group: [emeans]
+
+require emeans
+
+# 4,096 rows, frames of the 128 preceding rows and the current one. DuckDB answers them from a segment tree
+# whose states it combines into many frames, asking for the sources to be kept (PRESERVE_INPUT). A combine that
+# took a source's points left later frames short: a full frame held 1 to 17 points instead of 129.
+statement ok
+CREATE TABLE w AS SELECT i AS id, [(i % 7)::FLOAT, (i % 11)::FLOAT] AS v FROM range(4096) r(i);
+
+# Row id has min(id + 1, 129) rows in its frame: ids 0 .. 127 have fewer preceding rows than 128.
+query II
+SELECT count(*) FILTER (WHERE n <> least(id + 1, 129)), count(*)
+FROM (SELECT id, (emeans_agg(v, 1) OVER (ORDER BY id ROWS BETWEEN 128 PRECEDING AND CURRENT ROW)).n AS n FROM w)
+----
+0	4096
+
+statement ok
+SET threads = 8;
+
+query II
+SELECT count(*) FILTER (WHERE n <> least(id + 1, 129)), count(*)
+FROM (SELECT id, (emeans_agg(v, 1) OVER (ORDER BY id ROWS BETWEEN 128 PRECEDING AND CURRENT ROW)).n AS n FROM w)
+----
+0	4096
+
+# Each frame's whole result equals emeans_agg over the same rows as a plain aggregate: the points are sorted
+# before clustering, so the order the segment tree gathers them in does not matter. The frame reaches 2 rows
+# ahead, so every frame has at least 3 points for k = 3. Frames at the start (fewer than 131 rows), at the
+# first full frame (id 128), further on, and at the end (only 1 row ahead of 4094, none of 4095).
+statement ok
+CREATE TABLE framed AS
+SELECT id, emeans_agg(v, 3, 2, 5) OVER (ORDER BY id ROWS BETWEEN 128 PRECEDING AND 2 FOLLOWING) AS r FROM w;
+
+query II
+SELECT count(*), count(*) FILTER (WHERE f.r = (SELECT emeans_agg(v, 3, 2, 5) FROM w WHERE w.id BETWEEN f.id - 128 AND f.id + 2))
+FROM framed f WHERE f.id IN (0, 64, 128, 129, 1000, 2047, 4094, 4095)
+----
+8	8

@@ -30,9 +30,11 @@ void emeans_points_free(void *state);
 
 // The aggregate's callbacks over arrays of state pointers: update adds row i of the chunk (emeans_agg's
 // arguments) to states[i]; combine adds each source to its target; finalize writes each state's result
-// to rows offset.. of result, a NULL struct for a state without points.
+// to rows offset.. of result, a NULL struct for a state without points. With `destructive`, combine may take
+// a source's points and leave it empty (DuckDB's ALLOW_DESTRUCTIVE); otherwise the sources keep theirs.
 int emeans_agg_update(duckdb_data_chunk input, void **states, const emeans_agg_context *ctx, char *err);
-int emeans_agg_combine(void **sources, void **targets, idx_t count, const emeans_agg_context *ctx, char *err);
+int emeans_agg_combine(void **sources, void **targets, idx_t count, int destructive, const emeans_agg_context *ctx,
+                       char *err);
 int emeans_agg_finalize(void **states, idx_t count, duckdb_vector result, idx_t offset,
                         const emeans_agg_context *ctx, char *err);
 

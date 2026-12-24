@@ -131,7 +131,10 @@ void Update(Vector inputs[], AggregateInputData &aggr_input_data, idx_t input_co
 void Combine(Vector &source, Vector &target, AggregateInputData &aggr_input_data, idx_t count) {
 	char err[EMEANS_ERR_LEN];
 	auto &context = Context(aggr_input_data);
-	Check(emeans_agg_combine(States(source, count), States(target, count), count, &context, err), err, context);
+	// A window's segment tree combines the same source states into many frames, and asks for them to be kept.
+	const int destructive = aggr_input_data.combine_type == AggregateCombineType::ALLOW_DESTRUCTIVE;
+	Check(emeans_agg_combine(States(source, count), States(target, count), count, destructive, &context, err), err,
+	      context);
 }
 
 void Finalize(Vector &state, AggregateFinalizeInputData &finalize_data, Vector &result, idx_t count, idx_t offset) {
