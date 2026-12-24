@@ -139,14 +139,15 @@ static int set_dim(agg_state *s, int64_t dim, char *err) {
 	return 0;
 }
 
-static int append_row(agg_state *s, const double *row, int64_t dim, pin_list *pins, char *err) {
-	int64_t need = s->own + 1;
+// count rows of dim doubles onto s's own block, growing it.
+static int append_rows(agg_state *s, const double *rows, int64_t count, int64_t dim, pin_list *pins, char *err) {
+	int64_t need = s->own + count;
 	if (set_dim(s, dim, err) || pin_state(s, pins, err) || (need > s->cap && grow(s, need, pins, err))) {
 		return 1;
 	}
-	memcpy(s->rows + s->own * dim, row, (size_t)dim * sizeof(double));
+	memcpy(s->rows + s->own * dim, rows, (size_t)(count * dim) * sizeof(double));
 	s->own = need;
-	s->n++;
+	s->n += count;
 	return 0;
 }
 
@@ -278,7 +279,7 @@ static int update_row(idx_t row, update_ctx *ctx, agg_state *s, char *err) {
 	}
 	s->geometry = ctx->geometry;
 	return read_args(&ctx->args, row, &k, &nepochs, &seed, err) ||
-	       set_args(s, k, nepochs, seed, ctx->geographic, err) || append_row(s, ctx->row, dim, &ctx->pins, err);
+	       set_args(s, k, nepochs, seed, ctx->geographic, err) || append_rows(s, ctx->row, 1, dim, &ctx->pins, err);
 }
 
 // The context for a chunk's rows. Returns 0, or 1 with err when the points are neither geometries nor lists of
@@ -321,6 +322,22 @@ int emeans_agg_update(duckdb_data_chunk input, void **states, const emeans_agg_c
 	return rc;
 }
 
+// Calls fn on each block of s's points in turn: the own block (pinned by the caller), then each part, pinned
+// while fn reads it.
+typedef void (*rows_fn)(const agg_state *s, const double *rows, int64_t n, void *arg);
+
+static int each_block(agg_state *s, rows_fn fn, void *arg, char *err) {
+	fn(s, s->rows, s->own, arg);
+	for (int64_t p = 0; p < s->n_parts; p++) {
+		if (emeans_block_pin(s->parts[p].block, err)) {
+			return 1;
+		}
+		fn(s, emeans_block_data(s->parts[p].block), s->parts[p].n, arg);
+		emeans_block_unpin(s->parts[p].block);
+	}
+	return 0;
+}
+
 // Room for `need` parts on s.
 static int reserve_parts(agg_state *s, int64_t need, char *err) {
 	if (need <= s->parts_cap) {
@@ -349,21 +366,49 @@ static void move_parts(agg_state *src, agg_state *dst) {
 	memset(src, 0, sizeof(*src));
 }
 
-// The source's points become the target's, in O(1) of the points: their blocks change hands, unpinned.
-static int combine_one(agg_state *src, agg_state *dst, char *err) {
+typedef struct {
+	agg_state *dst;
+	pin_list *pins;
+	char *err;
+	int rc;
+} copy_ctx;
+
+static void copy_block(const agg_state *src, const double *rows, int64_t n, void *arg) {
+	copy_ctx *c = arg;
+	c->rc = c->rc || (n > 0 && append_rows(c->dst, rows, n, src->dim, c->pins, c->err));
+}
+
+// The source's points copied onto the target's own block, the source left as it was: a window's segment tree
+// combines the same states into many frames (AggregateCombineType::PRESERVE_INPUT).
+static int copy_points(agg_state *src, agg_state *dst, pin_list *pins, char *err) {
+	copy_ctx c = {dst, pins, err, 0};
+	return pin_state(src, pins, err) || each_block(src, copy_block, &c, err) || c.rc;
+}
+
+// The source's points become the target's. Destructive (DuckDB's hash and ungrouped aggregates): in O(1) of the
+// points, their blocks change hands, unpinned. Otherwise copied, as the source must keep them.
+static int combine_one(agg_state *src, agg_state *dst, int destructive, pin_list *pins, char *err) {
 	if (src->n == 0) {
 		return 0;
 	}
 	dst->geometry = src->geometry;
-	return set_args(dst, src->k, src->nepochs, src->seed, src->geographic, err) || set_dim(dst, src->dim, err) ||
-	       reserve_parts(dst, dst->n_parts + src->n_parts + 1, err) || (move_parts(src, dst), 0);
+	if (set_args(dst, src->k, src->nepochs, src->seed, src->geographic, err) || set_dim(dst, src->dim, err)) {
+		return 1;
+	}
+	if (!destructive) {
+		return copy_points(src, dst, pins, err);
+	}
+	return reserve_parts(dst, dst->n_parts + src->n_parts + 1, err) || (move_parts(src, dst), 0);
 }
 
-int emeans_agg_combine(void **sources, void **targets, idx_t count, const emeans_agg_context *c, char *err) {
-	(void)c;
+int emeans_agg_combine(void **sources, void **targets, idx_t count, int destructive, const emeans_agg_context *c,
+                       char *err) {
+	agg_state *pinned[2];
+	pin_list pins = {c->mem, pinned, 0};
 	int rc = 0;
 	for (idx_t i = 0; rc == 0 && i < count; i++) {
-		rc = combine_one((agg_state *)sources[i], (agg_state *)targets[i], err);
+		rc = combine_one((agg_state *)sources[i], (agg_state *)targets[i], destructive, &pins, err);
+		unpin_all(&pins);
 	}
 	return rc;
 }
@@ -380,22 +425,6 @@ typedef struct {
 	double origin[2]; // planar points: subtracted before, added back after
 	int planar;
 } layout;
-
-// Calls fn on each block of s's points in turn: the own block (pinned by the caller), then each part, pinned
-// while fn reads it.
-typedef void (*rows_fn)(const agg_state *s, const double *rows, int64_t n, void *arg);
-
-static int each_block(agg_state *s, rows_fn fn, void *arg, char *err) {
-	fn(s, s->rows, s->own, arg);
-	for (int64_t p = 0; p < s->n_parts; p++) {
-		if (emeans_block_pin(s->parts[p].block, err)) {
-			return 1;
-		}
-		fn(s, emeans_block_data(s->parts[p].block), s->parts[p].n, arg);
-		emeans_block_unpin(s->parts[p].block);
-	}
-	return 0;
-}
 
 static void lower_origin(const agg_state *s, const double *rows, int64_t n, void *arg) {
 	layout *l = arg;
