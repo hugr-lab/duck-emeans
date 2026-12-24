@@ -597,7 +597,8 @@ static void copy_row(run_state *s, int64_t j, int64_t row) {
 
 typedef struct {
 	run_state *s;
-	int64_t j; // the centroid just chosen
+	int64_t j;    // the centroid just chosen
+	double total; // one part only: the sum of min_dist over the rows, in row order
 } seed_task;
 
 static int may_come_closer(const run_state *s, int64_t j, int64_t i) {
@@ -623,14 +624,26 @@ static void seed_chunk(run_state *s, int64_t j, int64_t lo, int64_t count) {
 	}
 }
 
+// Adds min_dist of rows [lo, lo + count) to *total, in row order.
+static void add_min_dist(const run_state *s, int64_t lo, int64_t count, double *total) {
+	for (int64_t i = lo; i < lo + count; i++) {
+		*total += s->ws.min_dist[i];
+	}
+}
+
 // The part's rows, a chunk at a time. Ranges are disjoint and the rest is only read, so parts can run
-// concurrently.
+// concurrently. A single part also sums min_dist chunk by chunk, while the chunk is in cache: the same additions
+// in the same order as a pass over all rows afterwards.
 static void seed_part(void *arg, int part, int parts) {
-	const seed_task *t = arg;
+	seed_task *t = arg;
 	run_state *s = t->s;
 	int64_t hi = s->n * (part + 1) / parts;
 	for (int64_t lo = s->n * part / parts; lo < hi; lo += SEED_CHUNK) {
-		seed_chunk(s, t->j, lo, hi - lo < SEED_CHUNK ? hi - lo : SEED_CHUNK);
+		int64_t count = hi - lo < SEED_CHUNK ? hi - lo : SEED_CHUNK;
+		seed_chunk(s, t->j, lo, count);
+		if (parts == 1) {
+			add_min_dist(s, lo, count, &t->total);
+		}
 	}
 }
 
@@ -646,14 +659,14 @@ static void seed_gaps(run_state *s, int64_t j) {
 // distances are computed in parts, passing over rows that cannot come closer, and the total in row order on
 // this thread, so the draws do not depend on the number of threads.
 static double update_min_dist(run_state *s, int64_t j) {
-	seed_task t = {s, j};
+	seed_task t = {s, j, 0};
 	seed_gaps(s, j);
-	run_parts(s, seed_part, &t, parts_for(s, (double)s->n * (double)s->d));
-	double total = 0;
-	for (int64_t i = 0; i < s->n; i++) {
-		total += s->ws.min_dist[i];
+	int parts = parts_for(s, (double)s->n * (double)s->d);
+	run_parts(s, seed_part, &t, parts);
+	if (parts > 1) {
+		add_min_dist(s, 0, s->n, &t.total);
 	}
-	return total;
+	return t.total;
 }
 
 // The row a draw lands on when rows are weighted by min_dist; the last row with weight if rounding runs
