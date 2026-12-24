@@ -39,3 +39,33 @@ SELECT count(*), count(*) FILTER (WHERE f.r = (SELECT emeans_agg(v, 3, 2, 5) FRO
 FROM framed f WHERE f.id IN (0, 64, 128, 129, 1000, 2047, 4094, 4095)
 ----
 8	8
+
+# Geographic points, partitioned: the copied points keep the CRS (the frames cluster on the sphere and report
+# geographic) and stay within their partition. 3 partitions of 1,000 points, frames of the 64 preceding points
+# and 2 following; each frame's result is also checked against the plain aggregate over the same rows of the same
+# partition.
+statement ok
+CREATE TABLE g AS
+SELECT i % 3 AS grp, i // 3 AS seq,
+       ('POINT(' || ((i * 7919) % 3600) / 10.0 - 180 || ' ' || ((i * 104729) % 1700) / 10.0 - 85 || ')')::GEOMETRY('OGC:CRS84') AS pt
+FROM range(3000) r(i);
+
+statement ok
+CREATE TABLE gframed AS
+SELECT grp, seq, emeans_agg(pt, 3, 2, 9) OVER (PARTITION BY grp ORDER BY seq ROWS BETWEEN 64 PRECEDING AND 2 FOLLOWING) AS r
+FROM g;
+
+# Frame of row seq in its partition: seq - 64 .. seq + 2, clipped to 0 .. 999, so min(seq, 64) + 1 + min(999 - seq, 2) rows.
+query III
+SELECT count(*) FILTER (WHERE (r).n <> least(seq, 64) + 1 + least(999 - seq, 2)), count(*) FILTER (WHERE NOT (r).geographic),
+       count(*)
+FROM gframed
+----
+0	0	3000
+
+query II
+SELECT count(*),
+       count(*) FILTER (WHERE f.r = (SELECT emeans_agg(pt, 3, 2, 9) FROM g WHERE g.grp = f.grp AND g.seq BETWEEN f.seq - 64 AND f.seq + 2))
+FROM gframed f WHERE f.seq IN (0, 1, 64, 65, 500, 998, 999)
+----
+21	21
