@@ -754,8 +754,7 @@ static int label_points(label_job *job, const layout *l, const float *c, int par
 	return rc;
 }
 
-static int label_state(const agg_state *s, const layout *l, const float *c, int threads, int32_t *labels,
-                       char *err) {
+static int label_state(const agg_state *s, const layout *l, const float *c, int threads, int32_t *labels, char *err) {
 	label_job job = {s, NULL, NULL, NULL, 0, labels};
 	int parts = label_parts(s, threads);
 	return s->geometry ? label_points(&job, l, c, parts, err) : label_vectors(&job, c, parts, err);

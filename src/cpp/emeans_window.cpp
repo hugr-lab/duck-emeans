@@ -120,8 +120,8 @@ emeans_agg_context FitContext(ClientContext &client) {
 	CClientContextWrapper wrapper(client);
 	emeans_settings settings;
 	emeans_settings_read(reinterpret_cast<duckdb_client_context>(&wrapper), &settings);
-	return {reinterpret_cast<emeans_mem *>(&BufferManager::GetBufferManager(client)), settings.query,
-	        settings.max_work, settings.threads, 1};
+	return {reinterpret_cast<emeans_mem *>(&BufferManager::GetBufferManager(client)), settings.query, settings.max_work,
+	        settings.threads, 1};
 }
 
 void FitPartition(ClusterIdGlobalState &gstate, idx_t begin, idx_t end, PartitionLabels &out) {
