@@ -40,6 +40,10 @@ batch is split only when it has at least 4 million units of work (rows × k × d
 small calls of a `GROUP BY` stay on one thread each and do not oversubscribe the cores. The result is the
 same bits on any number of threads.
 
+`emeans_cluster_id` splits its fit and its labelling on threads it starts itself, not on DuckDB's scheduler:
+DuckDB's workers with rows of the partition are waiting for the fit, so they could not run its tasks.
+Partitions fitted at the same time share `emeans_threads` between them, so together they stay within it.
+
 ## Interrupts and time limits
 
 Every function that fits stops when its query is interrupted (Ctrl-C in the CLI, `con.interrupt()` in

@@ -169,6 +169,10 @@ A call splits a large batch, and each k-means++ seeding pass of `emeans_agg` and
 to `emeans_threads` parts (default 0, meaning DuckDB's `threads` setting), run as tasks on DuckDB's own scheduler. Small calls, such as one per group in a `GROUP BY`, stay on one thread. The result does not
 depend on the thread count.
 
+`emeans_cluster_id` is the exception: it fits a partition, and labels its rows, on threads it starts itself,
+because DuckDB's workers with rows of that partition are waiting for the fit and could not run its tasks.
+Partitions fitted at the same time share `emeans_threads` between them.
+
 The large buffers come from DuckDB's buffer manager: the float copy of the input, the fit's workspace,
 and `emeans_agg`'s points. They count against `memory_limit`. Between calls, an aggregate's points can
 be written to `temp_directory` when they do not fit. A query that needs more than the limit at once
