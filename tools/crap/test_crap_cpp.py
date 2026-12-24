@@ -116,9 +116,18 @@ def test_lines_for_refuses_a_shared_basename_alone():
 def test_lines_for_refuses_two_equally_good_candidates():
     coverage = {"/build/a/src/x.cpp": {5: 1}, "/build/b/src/x.cpp": {5: 0}}
     assert crap_cpp.lines_for(coverage, "src/x.cpp") is None
-    # One of them matching deeper is the answer again.
+    # A third candidate that alone matches a longer name whole is the answer: the two above share only
+    # src/x.cpp with other/src/x.cpp, so they are not whole matches of it.
     coverage["/build/b/other/src/x.cpp"] = {7: 1}
     assert crap_cpp.lines_for(coverage, "other/src/x.cpp") == {7: 1}
+
+
+def test_lines_for_prefers_the_deeper_of_two_whole_matches():
+    # The report's names are shorter than lizard's, and both end it whole: x.cpp (1 component)
+    # and src/x.cpp (2). The deeper one wins whichever the report lists first; refusing every
+    # name that has a rival would give None here.
+    for coverage in ({"x.cpp": {1: 1}, "src/x.cpp": {2: 1}}, {"src/x.cpp": {2: 1}, "x.cpp": {1: 1}}):
+        assert crap_cpp.lines_for(coverage, "/home/me/proj/src/x.cpp") == {2: 1}
 
 
 def test_lines_for_takes_an_exact_name_before_any_suffix():
