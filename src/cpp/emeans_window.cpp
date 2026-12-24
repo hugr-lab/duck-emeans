@@ -22,6 +22,7 @@
 #include "duckdb/storage/buffer_manager.hpp"
 
 #include <map>
+#include <atomic>
 #include <mutex>
 
 #include "emeans_query.hpp"
@@ -64,6 +65,8 @@ public:
 	}
 
 	std::mutex lock;
+	//! Partitions being fitted right now: they share emeans_threads, which each fit splits on threads of its own
+	std::atomic<int> fitting {0};
 	//! The hash group's arguments, from the first thread to finalize
 	optional_ptr<WindowCollection> collection;
 	//! By the partition's first row
@@ -124,8 +127,24 @@ emeans_agg_context FitContext(ClientContext &client) {
 	        settings.threads, 1};
 }
 
+// Counts a fit in progress for as long as it runs, whatever it throws.
+class Fitting {
+public:
+	explicit Fitting(std::atomic<int> &count) : count(count), now(++count) {
+	}
+	~Fitting() {
+		--count;
+	}
+	std::atomic<int> &count;
+	const int now; //!< fits in progress, this one included, when it started
+};
+
 void FitPartition(ClusterIdGlobalState &gstate, idx_t begin, idx_t end, PartitionLabels &out) {
-	const auto context = FitContext(gstate.client);
+	Fitting fitting(gstate.fitting);
+	auto context = FitContext(gstate.client);
+	// Several partitions fitted at once each start threads of their own: share emeans_threads between them, so they
+	// do not run threads x threads on the cores. The result does not depend on the thread count.
+	context.threads = MaxValue(1, context.threads / fitting.now);
 	auto mem = context.mem;
 	PartitionPoints points;
 	vector<bool> kept;
