@@ -79,3 +79,24 @@ SELECT count(*),
 FROM gframed f WHERE f.seq IN (0, 1, 64, 65, 500, 998, 999)
 ----
 21	21
+
+# The wide frames' race, repeated: it shows only when threads meet in the same nodes of the tree, so a single run
+# can miss it on a slow or busy machine. 5 runs on each of 4, 8 and 16 threads, each row's frame counted as above. A
+# combine that pinned the shared source state in place crashed this query in 20 of 20 runs on 16 threads.
+foreach t 4 8 16
+
+statement ok
+SET threads = ${t};
+
+loop i 0 5
+
+query II
+SELECT count(*) FILTER (WHERE n <> least(id, 2000) + 1 + least(8191 - id, 2000)), count(*)
+FROM (SELECT id, (emeans_agg(v, 1, 1) OVER (ORDER BY id ROWS BETWEEN 2000 PRECEDING AND 2000 FOLLOWING)).n AS n
+      FROM (SELECT i AS id, [(i % 7)::FLOAT, (i % 11)::FLOAT] AS v FROM range(8192) r(i)))
+----
+0	8192
+
+endloop
+
+endloop
