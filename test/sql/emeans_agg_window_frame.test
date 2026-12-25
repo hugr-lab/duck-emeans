@@ -86,7 +86,7 @@ FROM gframed f WHERE f.seq IN (0, 1, 64, 65, 500, 998, 999)
 foreach t 4 8 16
 
 statement ok
-SET threads = ${t};
+SET threads = {t};
 
 loop i 0 5
 
