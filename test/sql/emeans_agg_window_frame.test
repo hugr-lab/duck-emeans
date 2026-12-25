@@ -26,6 +26,16 @@ FROM (SELECT id, (emeans_agg(v, 1) OVER (ORDER BY id ROWS BETWEEN 128 PRECEDING 
 ----
 0	4096
 
+# Wide frames: 8,192 rows, 2,000 on each side, so frames evaluated on different threads (a thread takes 2,048
+# rows at a time) read the same upper nodes of the tree at once. A combine that pinned the source state in place
+# crashed here. Row id's frame: min(id, 2000) rows before it, itself, min(8191 - id, 2000) after it.
+query II
+SELECT count(*) FILTER (WHERE n <> least(id, 2000) + 1 + least(8191 - id, 2000)), count(*)
+FROM (SELECT id, (emeans_agg(v, 1, 1) OVER (ORDER BY id ROWS BETWEEN 2000 PRECEDING AND 2000 FOLLOWING)).n AS n
+      FROM (SELECT i AS id, [(i % 7)::FLOAT, (i % 11)::FLOAT] AS v FROM range(8192) r(i)))
+----
+0	8192
+
 # Each frame's whole result equals emeans_agg over the same rows as a plain aggregate: the points are sorted
 # before clustering, so the order the segment tree gathers them in does not matter. The frame reaches 2 rows
 # ahead, so every frame has at least 3 points for k = 3. Frames at the start (fewer than 131 rows), at the

@@ -8,7 +8,8 @@
 // and read back on the next pin.
 //
 // A block is pinned when allocated. Its data pointer is valid only while it is pinned; a pin may move it.
-// Blocks are not thread safe: one thread uses a block at a time.
+// Blocks are not thread safe: one thread uses a block at a time. The exception is emeans_block_read, which
+// leaves the block as it is, so several threads may read one block with it at once.
 
 #include "emeans.h"
 
@@ -24,6 +25,11 @@ void *emeans_block_data(emeans_block *b); // NULL while unpinned
 int emeans_block_pin(emeans_block *b, char *err);
 void emeans_block_unpin(emeans_block *b);
 void emeans_block_free(emeans_block *b); // NULL is ignored
+
+// Calls fn on the block's data under a pin of the call's own, whether or not the block is pinned. Returns fn's
+// result, or 1 with a message in err when the block cannot be read back.
+typedef int (*emeans_read_fn)(const void *data, void *arg);
+int emeans_block_read(const emeans_block *b, emeans_read_fn fn, void *arg, char *err);
 
 // An allocator for emeans_fit's workspace (emeans_params.allocator) that takes it from mem.
 emeans_allocator emeans_mem_allocator(emeans_mem *mem);
