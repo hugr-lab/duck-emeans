@@ -552,6 +552,9 @@ static void fit_params(const agg_state *s, const emeans_agg_context *c, emeans_p
 	p->kmeans_plus_plus = 1;
 	p->allocator = emeans_mem_allocator(c->mem);
 	emeans_query_attach(p, c->query);
+	if (c->own_threads) {
+		p->parallel = NULL; // emeans_parallel_for: DuckDB's workers may be waiting for this fit (emeans_agg.h)
+	}
 }
 
 // The fit of a state's points: in canonical form and sorted, so the result does not depend on the order
@@ -640,89 +643,131 @@ int emeans_points_add(void *state, duckdb_data_chunk input, idx_t first, idx_t e
 	return rc;
 }
 
+// A window state's labels, its rows split into parts on threads of the extension's own (emeans_parallel_for):
+// DuckDB's workers may be waiting for this very partition. Each row is labelled alone, with the code it always
+// had, so the labels do not depend on the number of parts.
+typedef struct {
+	const agg_state *s;
+	const double *q;         // geometries: the centroids as (x, y), or as unit vectors on the sphere
+	const emeans_kernel *kn; // vectors
+	float *scratch;          // vectors: per part, the kernel's scratch, then one row as floats
+	int64_t part_floats;
+	int32_t *labels;
+} label_job;
+
 // Labels as emeans_assign_point gives them for emeans_agg's centroids: Euclidean on (x, y), in double.
-static void label_planar(const agg_state *s, const double *c, int32_t *labels) {
-	for (int64_t i = 0; i < s->n; i++) {
+static void planar_rows(const label_job *job, int64_t lo, int64_t hi) {
+	const agg_state *s = job->s;
+	for (int64_t i = lo; i < hi; i++) {
 		double best_d = INFINITY;
 		for (int64_t j = 0; j < s->k; j++) {
-			double dx = s->rows[2 * i] - c[2 * j], dy = s->rows[2 * i + 1] - c[2 * j + 1];
+			double dx = s->rows[2 * i] - job->q[2 * j], dy = s->rows[2 * i + 1] - job->q[2 * j + 1];
 			double d = dx * dx + dy * dy;
 			if (d < best_d) {
 				best_d = d;
-				labels[i] = (int32_t)j + 1;
+				job->labels[i] = (int32_t)j + 1;
 			}
 		}
 	}
 }
 
-// The same along the sphere, with the great-circle distance in double, for [longitude, latitude] centroids.
-static int label_geographic(const agg_state *s, const double *c, int32_t *labels, char *err) {
-	double *q = emeans_array_malloc(s->k, 3, sizeof(double));
-	if (!q) {
-		return emeans_error(err, "out of memory");
-	}
-	for (int64_t j = 0; j < s->k; j++) {
-		emeans_lonlat_to_unit_d(c[2 * j], c[2 * j + 1], q + 3 * j);
-	}
-	for (int64_t i = 0; i < s->n; i++) {
+// The same along the sphere, with the great-circle distance in double, against the centroids' unit vectors.
+static void geographic_rows(const label_job *job, int64_t lo, int64_t hi) {
+	const agg_state *s = job->s;
+	for (int64_t i = lo; i < hi; i++) {
 		double p[3], best_d = INFINITY;
 		emeans_lonlat_to_unit_d(s->rows[2 * i], s->rows[2 * i + 1], p);
 		for (int64_t j = 0; j < s->k; j++) {
-			double d = emeans_great_circle_m_d(p, q + 3 * j);
+			double d = emeans_great_circle_m_d(p, job->q + 3 * j);
 			if (d < best_d) {
 				best_d = d;
-				labels[i] = (int32_t)j + 1;
+				job->labels[i] = (int32_t)j + 1;
 			}
 		}
 	}
-	free(q);
-	return 0;
 }
 
-// Vectors as emeans_assign labels them: the float32 kernel against the float centroids.
-typedef struct {
-	float *ct, *bias, *scratch, *x;
-} kernel_buffers;
+// Vectors as emeans_assign labels them: the float32 kernel against the float centroids, one row per call.
+static void vector_rows(const label_job *job, int64_t lo, int64_t hi, float *scratch) {
+	const agg_state *s = job->s;
+	float *x = scratch + emeans_kernel_scratch(s->dim);
+	const int64_t first = 0;
+	for (int64_t i = lo; i < hi; i++) {
+		for (int64_t t = 0; t < s->dim; t++) {
+			x[t] = (float)s->rows[i * s->dim + t];
+		}
+		emeans_kernel_nearest(job->kn, x, &first, 1, &job->labels[i], scratch);
+		job->labels[i]++;
+	}
+}
 
-static int label_vectors(const agg_state *s, const float *c, int32_t *labels, char *err) {
-	int64_t d = s->dim;
-	kernel_buffers kb = {emeans_array_malloc(s->k, d, sizeof(float)), emeans_array_malloc(s->k, 1, sizeof(float)),
-	                     emeans_array_malloc(emeans_kernel_scratch(d), 1, sizeof(float)),
-	                     emeans_array_malloc(d, 1, sizeof(float))};
-	int rc = !kb.ct || !kb.bias || !kb.scratch || !kb.x ? emeans_error(err, "out of memory") : 0;
+static void label_part(void *arg, int part, int parts) {
+	const label_job *job = arg;
+	int64_t lo = job->s->n * part / parts, hi = job->s->n * (part + 1) / parts;
+	if (!job->s->geometry) {
+		vector_rows(job, lo, hi, job->scratch + part * job->part_floats);
+	} else if (job->s->geographic) {
+		geographic_rows(job, lo, hi);
+	} else {
+		planar_rows(job, lo, hi);
+	}
+}
+
+// As many parts as the labelling has work for (n x k x dimension), at least 4e6 units each, at most `threads`.
+static int label_parts(const agg_state *s, int threads) {
+	double by_work = (double)s->n * (double)s->k * (double)(s->geometry ? 3 : s->dim) / 4e6;
+	int most = threads < EMEANS_MAX_THREADS ? threads : EMEANS_MAX_THREADS;
+	return by_work < (double)most ? (by_work < 1 ? 1 : (int)by_work) : most;
+}
+
+static int label_vectors(label_job *job, const float *c, int parts, char *err) {
+	const agg_state *s = job->s;
+	job->part_floats = emeans_kernel_scratch(s->dim) + s->dim;
+	float *ct = emeans_array_malloc(s->k, s->dim, sizeof(float)), *bias = emeans_array_malloc(s->k, 1, sizeof(float));
+	job->scratch = emeans_array_malloc(parts, job->part_floats, sizeof(float));
+	int rc = !ct || !bias || !job->scratch ? emeans_error(err, "out of memory") : 0;
 	if (rc == 0) {
 		emeans_kernel kn;
-		emeans_kernel_init(&kn, kb.ct, kb.bias, s->k, d, 0);
+		emeans_kernel_init(&kn, ct, bias, s->k, s->dim, 0);
 		for (int64_t j = 0; j < s->k; j++) {
-			emeans_kernel_set(&kn, j, c + j * d);
+			emeans_kernel_set(&kn, j, c + j * s->dim);
 		}
-		const int64_t first = 0;
-		for (int64_t i = 0; i < s->n; i++) {
-			for (int64_t t = 0; t < d; t++) {
-				kb.x[t] = (float)s->rows[i * d + t];
-			}
-			emeans_kernel_nearest(&kn, kb.x, &first, 1, &labels[i], kb.scratch);
-			labels[i]++;
-		}
+		job->kn = &kn;
+		emeans_parallel_for(label_part, job, parts);
 	}
-	free(kb.ct);
-	free(kb.bias);
-	free(kb.scratch);
-	free(kb.x);
+	free(ct);
+	free(bias);
+	free(job->scratch);
 	return rc;
 }
 
-static int label_state(const agg_state *s, const layout *l, const float *c, int32_t *labels, char *err) {
-	if (!s->geometry) {
-		return label_vectors(s, c, labels, err);
+// The centroids' unit vectors in q, from [longitude, latitude] pairs.
+static double *unit_centroids(const double *c, int64_t k) {
+	double *q = emeans_array_malloc(k, 3, sizeof(double));
+	for (int64_t j = 0; q && j < k; j++) {
+		emeans_lonlat_to_unit_d(c[2 * j], c[2 * j + 1], q + 3 * j);
 	}
+	return q;
+}
+
+static int label_points(label_job *job, const layout *l, const float *c, int parts, char *err) {
 	int64_t cols;
-	double *centroids = output_centroids(s, l, c, &cols);
-	int rc = !centroids ? emeans_error(err, "out of memory")
-	         : s->geographic ? label_geographic(s, centroids, labels, err)
-	                         : (label_planar(s, centroids, labels), 0);
+	double *centroids = output_centroids(job->s, l, c, &cols);
+	double *q = centroids && job->s->geographic ? unit_centroids(centroids, job->s->k) : NULL;
+	int rc = !centroids || (job->s->geographic && !q) ? emeans_error(err, "out of memory") : 0;
+	if (rc == 0) {
+		job->q = job->s->geographic ? q : centroids;
+		emeans_parallel_for(label_part, job, parts);
+	}
+	free(q);
 	free(centroids);
 	return rc;
+}
+
+static int label_state(const agg_state *s, const layout *l, const float *c, int threads, int32_t *labels, char *err) {
+	label_job job = {s, NULL, NULL, NULL, 0, labels};
+	int parts = label_parts(s, threads);
+	return s->geometry ? label_points(&job, l, c, parts, err) : label_vectors(&job, c, parts, err);
 }
 
 int64_t emeans_points_count(const void *state) {
@@ -743,7 +788,7 @@ int emeans_points_label(void *state, const emeans_agg_context *c, int32_t *label
 	emeans_output out;
 	// make_layout reads the points, so after the pin
 	int rc = make_layout(s, s->geometry, &l, err) || fit_model(s, c, &l, &b, &out, err) ||
-	         label_state(s, &l, b.c, labels, err);
+	         label_state(s, &l, b.c, c->threads, labels, err);
 	free_fit(&b);
 	unpin_all(&pins);
 	return rc;

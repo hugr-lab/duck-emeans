@@ -165,9 +165,16 @@ cap the work up front, in units of rows × k × d summed over the passes:
 SET emeans_max_work = 1e12;   -- default 0: no cap
 ```
 
-A call splits a large batch, and each k-means++ seeding pass of `emeans_agg` and `emeans_cluster_id`, into up
-to `emeans_threads` parts (default 0, meaning DuckDB's `threads` setting), run as tasks on DuckDB's own scheduler. Small calls, such as one per group in a `GROUP BY`, stay on one thread. The result does not
-depend on the thread count.
+A call splits a large batch, and each k-means++ seeding pass of `emeans_agg`, into up to `emeans_threads` parts
+(default 0, meaning DuckDB's `threads` setting), run as tasks on DuckDB's own scheduler. Small calls, such as one
+per group in a `GROUP BY`, stay on one thread. The result does not depend on the thread count.
+
+`emeans_cluster_id` is the exception: it fits a partition, seeding included, and labels its rows on threads it
+starts itself, because DuckDB's workers with rows of that partition are waiting for the fit and could not run its
+tasks. A fit that starts while other partitions of the same window hash group are being fitted takes
+`emeans_threads` divided by the fits then running, at least one thread. That reduces oversubscription with
+`PARTITION BY` but does not bound it: a fit keeps its share as others start and end, and partitions in different
+hash groups do not count each other.
 
 The large buffers come from DuckDB's buffer manager: the float copy of the input, the fit's workspace,
 and `emeans_agg`'s points. They count against `memory_limit`. Between calls, an aggregate's points can

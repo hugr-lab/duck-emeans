@@ -22,6 +22,7 @@
 #include "duckdb/storage/buffer_manager.hpp"
 
 #include <map>
+#include <atomic>
 #include <mutex>
 
 #include "emeans_query.hpp"
@@ -64,6 +65,8 @@ public:
 	}
 
 	std::mutex lock;
+	//! Partitions being fitted right now: they share emeans_threads, which each fit splits on threads of its own
+	std::atomic<int> fitting {0};
 	//! The hash group's arguments, from the first thread to finalize
 	optional_ptr<WindowCollection> collection;
 	//! By the partition's first row
@@ -120,12 +123,28 @@ emeans_agg_context FitContext(ClientContext &client) {
 	CClientContextWrapper wrapper(client);
 	emeans_settings settings;
 	emeans_settings_read(reinterpret_cast<duckdb_client_context>(&wrapper), &settings);
-	return {reinterpret_cast<emeans_mem *>(&BufferManager::GetBufferManager(client)), settings.query,
-	        settings.max_work, settings.threads};
+	return {reinterpret_cast<emeans_mem *>(&BufferManager::GetBufferManager(client)), settings.query, settings.max_work,
+	        settings.threads, 1};
 }
 
+// Counts a fit in progress for as long as it runs, whatever it throws.
+class Fitting {
+public:
+	explicit Fitting(std::atomic<int> &count) : count(count), now(++count) {
+	}
+	~Fitting() {
+		--count;
+	}
+	std::atomic<int> &count;
+	const int now; //!< fits in progress, this one included, when it started
+};
+
 void FitPartition(ClusterIdGlobalState &gstate, idx_t begin, idx_t end, PartitionLabels &out) {
-	const auto context = FitContext(gstate.client);
+	Fitting fitting(gstate.fitting);
+	auto context = FitContext(gstate.client);
+	// Several partitions fitted at once each start threads of their own: share emeans_threads between them, so they
+	// do not run threads x threads on the cores. The result does not depend on the thread count.
+	context.threads = MaxValue(1, context.threads / fitting.now);
 	auto mem = context.mem;
 	PartitionPoints points;
 	vector<bool> kept;
@@ -199,8 +218,16 @@ void Evaluate(ExecutionContext &, DataChunk &, DataChunk &bounds, Vector &result
 	auto partition_end = FlatVector::GetData<const idx_t>(bounds.data[PARTITION_END]);
 	auto rdata = FlatVector::GetDataMutable<int32_t>(result);
 	auto &rmask = FlatVector::ValidityMutable(result);
+	// A chunk's rows nearly always share a partition: look its labels up once while they do, not once per row (each
+	// lookup takes the global lock and the partition's).
+	PartitionLabels *labels = nullptr;
+	idx_t labels_begin = 0;
 	for (idx_t i = 0; i < bounds.size(); i++, row_idx++) {
-		const int32_t label = Labels(gstate, partition_begin[i], partition_end[i]).labels[row_idx - partition_begin[i]];
+		if (!labels || partition_begin[i] != labels_begin) {
+			labels_begin = partition_begin[i];
+			labels = &Labels(gstate, labels_begin, partition_end[i]);
+		}
+		const int32_t label = labels->labels[row_idx - labels_begin];
 		rdata[i] = label;
 		if (label == 0) {
 			rmask.SetInvalid(i);

@@ -92,7 +92,7 @@ unique_ptr<FunctionData> Bind(BindAggregateFunctionInput &input) {
 	emeans_settings settings;
 	emeans_settings_read(reinterpret_cast<duckdb_client_context>(&wrapper), &settings);
 	emeans_agg_context agg {reinterpret_cast<emeans_mem *>(&BufferManager::GetBufferManager(context)), settings.query,
-	                        settings.max_work, settings.threads};
+	                        settings.max_work, settings.threads, 0};
 	return make_uniq<AggBindData>(agg);
 }
 
