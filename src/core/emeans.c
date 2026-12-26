@@ -43,7 +43,7 @@ typedef struct {
 	int32_t *touched;     // clusters with n_j > 0 in the current batch, k
 	int32_t *targets;     // dead clusters at a revival, k
 	float *unit;          // spherical: the centroid directions, k x d
-	float *scratch;       // the kernel's scratch, one block per thread
+	float *scratch;       // the kernel's scratch, one block per part of a batch (batch_parts), not per thread
 	emeans_kernel kernel; // ct (d x k) and bias (k) of the assignment centroids
 } workspace;
 
