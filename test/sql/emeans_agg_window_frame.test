@@ -12,7 +12,7 @@ CREATE TABLE w AS SELECT i AS id, [(i % 7)::FLOAT, (i % 11)::FLOAT] AS v FROM ra
 
 # Row id has min(id + 1, 129) rows in its frame: ids 0 .. 127 have fewer preceding rows than 128.
 query II
-SELECT count(*) FILTER (WHERE n <> least(id + 1, 129)), count(*)
+SELECT count(*) FILTER (WHERE n IS DISTINCT FROM least(id + 1, 129)), count(*)
 FROM (SELECT id, (emeans_agg(v, 1) OVER (ORDER BY id ROWS BETWEEN 128 PRECEDING AND CURRENT ROW)).n AS n FROM w)
 ----
 0	4096
@@ -21,7 +21,7 @@ statement ok
 SET threads = 8;
 
 query II
-SELECT count(*) FILTER (WHERE n <> least(id + 1, 129)), count(*)
+SELECT count(*) FILTER (WHERE n IS DISTINCT FROM least(id + 1, 129)), count(*)
 FROM (SELECT id, (emeans_agg(v, 1) OVER (ORDER BY id ROWS BETWEEN 128 PRECEDING AND CURRENT ROW)).n AS n FROM w)
 ----
 0	4096
@@ -67,7 +67,8 @@ FROM g;
 
 # Frame of row seq in its partition: seq - 64 .. seq + 2, clipped to 0 .. 999, so min(seq, 64) + 1 + min(999 - seq, 2) rows.
 query III
-SELECT count(*) FILTER (WHERE (r).n <> least(seq, 64) + 1 + least(999 - seq, 2)), count(*) FILTER (WHERE NOT (r).geographic),
+SELECT count(*) FILTER (WHERE (r).n IS DISTINCT FROM least(seq, 64) + 1 + least(999 - seq, 2)),
+       count(*) FILTER (WHERE (r).geographic IS NOT TRUE),
        count(*)
 FROM gframed
 ----
@@ -79,3 +80,28 @@ SELECT count(*),
 FROM gframed f WHERE f.seq IN (0, 1, 64, 65, 500, 998, 999)
 ----
 21	21
+
+# The wide frames' race, repeated: it shows only when threads meet in the same nodes of the tree, so a single run
+# can miss it on a slow or busy machine. 8,192 rows are 4 chunks of 2,048, and DuckDB gives the window at most 4 tasks
+# for them, so 4 threads are as many as ever meet here: 5 runs on 4. A combine that pinned the shared source state in
+# place crashed this query in 20 of 20 runs on 16 threads, and as often on 4; on busy cores it still crashed in 8 of 10
+# runs, so 5 runs all pass by chance about 0.03% of the time (0.2^5).
+#
+# CI's release test jobs run the SQL tests through DuckDB's run_tests.py, which retries a crashed batch and reports a
+# pass if a retry passes: a race that crashed only sometimes could get through there. The CRAP job runs unittest
+# directly (tools/crap/crap.py), without retries, on its instrumented build: that run is the one this test gates on.
+statement ok
+SET threads = 4;
+
+loop i 0 5
+
+# The comment line below names the run in a failure's output: the runner substitutes {i} in it.
+query II
+-- run {i} of 5, 4 threads
+SELECT count(*) FILTER (WHERE n IS DISTINCT FROM least(id, 2000) + 1 + least(8191 - id, 2000)), count(*)
+FROM (SELECT id, (emeans_agg(v, 1, 1) OVER (ORDER BY id ROWS BETWEEN 2000 PRECEDING AND 2000 FOLLOWING)).n AS n
+      FROM (SELECT i AS id, [(i % 7)::FLOAT, (i % 11)::FLOAT] AS v FROM range(8192) r(i)))
+----
+0	8192
+
+endloop
