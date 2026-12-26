@@ -128,21 +128,39 @@ void Update(Vector inputs[], AggregateInputData &aggr_input_data, idx_t input_co
 	      context);
 }
 
+// Frees the states' points and leaves them empty, for a callback that is about to throw. A window aggregate's
+// frame states are destroyed only after a finalize that returns (WindowSegmentTreePart::Finalize; the naive
+// aggregator is the same), so on a throw nobody else frees their blocks, and they would stay allocated until the
+// database closes. Left empty, the states are harmless to the destructor of a caller that does run it.
+void Release(void **states, idx_t count) {
+	for (idx_t i = 0; i < count; i++) {
+		emeans_points_free(states[i]);
+		emeans_points_init(states[i]);
+	}
+}
+
 void Combine(Vector &source, Vector &target, AggregateInputData &aggr_input_data, idx_t count) {
 	char err[EMEANS_ERR_LEN];
 	auto &context = Context(aggr_input_data);
 	// A window's segment tree combines the same source states into many frames, and asks for them to be kept.
 	const int destructive = aggr_input_data.combine_type == AggregateCombineType::ALLOW_DESTRUCTIVE;
-	Check(emeans_agg_combine(States(source, count), States(target, count), count, destructive, &context, err), err,
-	      context);
+	auto targets = States(target, count);
+	const int rc = emeans_agg_combine(States(source, count), targets, count, destructive, &context, err);
+	if (rc) {
+		Release(targets, count);
+	}
+	Check(rc, err, context);
 }
 
 void Finalize(Vector &state, AggregateFinalizeInputData &finalize_data, Vector &result, idx_t count, idx_t offset) {
 	char err[EMEANS_ERR_LEN];
 	auto &context = finalize_data.bind_data->Cast<AggBindData>().context;
-	Check(emeans_agg_finalize(States(state, count), count, reinterpret_cast<duckdb_vector>(&result), offset, &context,
-	                          err),
-	      err, context);
+	auto states = States(state, count);
+	const int rc = emeans_agg_finalize(states, count, reinterpret_cast<duckdb_vector>(&result), offset, &context, err);
+	if (rc) {
+		Release(states, count); // a window's frame states would not be destroyed after the throw
+	}
+	Check(rc, err, context);
 }
 
 void Destroy(Vector &state, AggregateInputData &, idx_t count) {

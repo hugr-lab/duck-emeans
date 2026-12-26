@@ -1,0 +1,49 @@
+# name: test/sql/emeans_agg_window_leak.test
+# description: a windowed emeans_agg that fails frees its frame states' points: nothing stays allocated after the error
+# group: [emeans]
+
+require emeans
+
+# DuckDB destroys a window aggregate's frame states only after a finalize that returns, so the states of a chunk
+# whose finalize throws were never freed, and their points stayed in the buffer manager until the database closed
+# (about 296 MB per failure here). Frames of 1,500 rows before and 1 after: the last row's frame has 2 rows, fewer
+# than k = 3, so its chunk's finalize fails, every time.
+statement ok
+SET threads = 4;
+
+statement ok
+CREATE TABLE w AS SELECT i AS id, [(i % 7)::FLOAT, (i % 11)::FLOAT] AS v FROM range(8192) r(i);
+
+query I
+SELECT memory_usage_bytes FROM duckdb_memory() WHERE tag = 'EXTENSION'
+----
+0
+
+statement error
+SELECT sum(n) FROM (SELECT (emeans_agg(v, 3) OVER (ORDER BY id ROWS BETWEEN 1500 PRECEDING AND 1 FOLLOWING)).n AS n FROM w)
+----
+k must not exceed n
+
+query I
+SELECT memory_usage_bytes FROM duckdb_memory() WHERE tag = 'EXTENSION'
+----
+0
+
+# Again: a leak would add up.
+statement error
+SELECT sum(n) FROM (SELECT (emeans_agg(v, 3) OVER (ORDER BY id ROWS BETWEEN 1500 PRECEDING AND 1 FOLLOWING)).n AS n FROM w)
+----
+k must not exceed n
+
+query I
+SELECT memory_usage_bytes FROM duckdb_memory() WHERE tag = 'EXTENSION'
+----
+0
+
+# A query that succeeds afterwards still gets every frame right: each row's frame has min(id, 1500) rows before it,
+# itself, and min(8191 - id, 1) after it.
+query I
+SELECT count(*) FILTER (WHERE n IS DISTINCT FROM least(id, 1500) + 1 + least(8191 - id, 1))
+FROM (SELECT id, (emeans_agg(v, 1) OVER (ORDER BY id ROWS BETWEEN 1500 PRECEDING AND 1 FOLLOWING)).n AS n FROM w)
+----
+0
