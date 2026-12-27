@@ -42,8 +42,23 @@ def tool(name):
     return [shutil.which(name) or name]
 
 
-def run(cmd, env=None, quiet=True):
-    out = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=quiet, text=True)
+# The SQL tests take a few minutes at -O0; past this, a test has hung. Without a limit the CI job runs until its own
+# 60-minute limit and is cancelled before the captured output, which names the hung file, is printed.
+SQL_TIMEOUT = 20 * 60
+
+
+def text(stream):
+    """What a timed-out command printed: TimeoutExpired keeps bytes even when the run asked for text."""
+    if stream is None:
+        return ""
+    return stream.decode(errors="replace") if isinstance(stream, bytes) else stream
+
+
+def run(cmd, env=None, quiet=True, timeout=None):
+    try:
+        out = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=quiet, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as expired:
+        sys.exit(f"command timed out after {timeout} s: {' '.join(cmd)}\n{text(expired.stdout)}{text(expired.stderr)}")
     if out.returncode != 0:
         sys.exit(f"command failed: {' '.join(cmd)}\n{out.stdout if quiet else ''}{out.stderr if quiet else ''}")
     return out.stdout
@@ -103,7 +118,7 @@ def sql_tests():
          "-DCMAKE_CXX_COMPILER=clang++",
          "-DCMAKE_EXE_LINKER_FLAGS=-fprofile-instr-generate", "-DCMAKE_SHARED_LINKER_FLAGS=-fprofile-instr-generate"])
     run(["cmake", "--build", cmake_dir])
-    out = run([os.path.join(cmake_dir, "test", "unittest"), "test/sql/*"], env=profile_env("sql"))
+    out = run([os.path.join(cmake_dir, "test", "unittest"), "test/sql/*"], env=profile_env("sql"), timeout=SQL_TIMEOUT)
     # A missing extension skips every file and still passes.
     if "require emeans" in out:
         sys.exit(f"the SQL tests skipped on 'require emeans':\n{out}")
