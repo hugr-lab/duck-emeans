@@ -1,0 +1,75 @@
+# name: test/sql/emeans_cluster_id_parts.test
+# description: emeans_cluster_id labels a large partition in parts on threads of its own: the labels are those of the two-call form and of one thread
+# group: [emeans]
+
+require emeans
+
+# One partition of 40,000 rows and k = 70: labelling is n x k x 3 = 8.4e6 units of work (vectors of 3, and points,
+# counted as 3), which at 4e6 a part and emeans_threads = 4 makes 2 parts. Every other test labels on one part.
+statement ok
+CREATE TABLE pts AS
+SELECT i, (i * 7919 % 10007) / 10007.0 * 300 - 150 AS x, (i * 104729 % 10009) / 10009.0 * 120 - 60 AS y
+FROM range(40000) r(i);
+
+statement ok
+SET threads = 4;
+
+statement ok
+SET emeans_threads = 4;
+
+# Vectors: the label emeans_assign gives with emeans_agg's centroids, on every row.
+query II
+SELECT count(*), count(*) FILTER (WHERE id IS DISTINCT FROM two_call) FROM (
+    SELECT emeans_cluster_id(v, 70) OVER () AS id, (emeans_assign(v, (emeans_agg(v, 70) OVER ()).centroids)).label AS two_call
+    FROM (SELECT [x, y, x * y / 100] AS v FROM pts))
+----
+40000	0
+
+# Planar points, and geographic ones (OGC:CRS84) across the antimeridian: the label emeans_assign_point gives.
+query II
+SELECT count(*), count(*) FILTER (WHERE id IS DISTINCT FROM two_call) FROM (
+    SELECT emeans_cluster_id(g, 70) OVER () AS id, (emeans_assign_point(g, (emeans_agg(g, 70) OVER ()).centroids)).label AS two_call
+    FROM (SELECT ('POINT(' || x || ' ' || y || ')')::GEOMETRY AS g FROM pts))
+----
+40000	0
+
+query II
+SELECT count(*), count(*) FILTER (WHERE id IS DISTINCT FROM two_call) FROM (
+    SELECT emeans_cluster_id(g, 70) OVER () AS id, (emeans_assign_point(g, (emeans_agg(g, 70) OVER ()).centroids)).label AS two_call
+    FROM (SELECT ('POINT(' || (x + 180) % 360 - 180 || ' ' || y || ')')::GEOMETRY('OGC:CRS84') AS g FROM pts))
+----
+40000	0
+
+# The labels on 4 threads (2 parts) are the labels on 1 (one part).
+statement ok
+CREATE TABLE four AS SELECT i, emeans_cluster_id([x, y, x * y / 100], 70) OVER () AS id FROM pts;
+
+statement ok
+SET threads = 1;
+
+statement ok
+SET emeans_threads = 1;
+
+statement ok
+CREATE TABLE one AS SELECT i, emeans_cluster_id([x, y, x * y / 100], 70) OVER () AS id FROM pts;
+
+query II
+SELECT count(*), count(*) FILTER (WHERE one.id IS DISTINCT FROM four.id) FROM one JOIN four USING (i)
+----
+40000	0
+
+# Several partitions fitted at once share emeans_threads: 8 partitions of 40,000 (partition j is pts shifted by j)
+# on 8 threads, each labelled on 2 parts when it fits alone. The labels are still the two-call form's.
+statement ok
+SET threads = 8;
+
+statement ok
+SET emeans_threads = 8;
+
+query II
+SELECT count(*), count(*) FILTER (WHERE id IS DISTINCT FROM two_call) FROM (
+    SELECT emeans_cluster_id(v, 70) OVER w AS id, (emeans_assign(v, (emeans_agg(v, 70) OVER w).centroids)).label AS two_call
+    FROM (SELECT j AS part, [x + j, y, x * y / 100] AS v FROM pts, range(8) r(j))
+    WINDOW w AS (PARTITION BY part))
+----
+320000	0

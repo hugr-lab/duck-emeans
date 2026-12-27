@@ -22,6 +22,10 @@ typedef struct {
 	void *query;
 	double max_work;
 	int threads;
+	// Split the fit and the labels on threads of the extension's own, not on DuckDB's scheduler. For
+	// emeans_cluster_id: the scheduler's workers with rows of the partition wait for its fit, so they cannot run
+	// its tasks.
+	int own_threads;
 } emeans_agg_context;
 
 size_t emeans_points_size(void);

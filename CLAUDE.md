@@ -51,7 +51,10 @@ Use `rtk` as a command prefix in this environment (see the user's global instruc
   against. `emeans.c`: the loop, revival and closing (`emeans_fit`, Euclidean and spherical), one
   allocation per call; the kernel's transposed centroids are refreshed whenever a centroid moves.
   `parallel.c`: the fork-join used to split a large batch when the caller gives no `params.parallel`;
-  the SQL functions give DuckDB's scheduler (`emeans_query_attach`, `src/cpp/emeans_query.cpp`). On macOS the kernel uses Accelerate's
+  the SQL functions give DuckDB's scheduler (`emeans_query_attach`, `src/cpp/emeans_query.cpp`), except
+  `emeans_cluster_id`, whose fit and labels split on threads of its own (`emeans_agg_context.own_threads`): DuckDB's
+  workers with rows of the partition wait for its fit. A fit takes `emeans_threads` divided by the fits running in
+  its window hash group when it starts (at least 1): fewer threads at once, not a bound. On macOS the kernel uses Accelerate's
   `cblas_sgemm` (`EMEANS_USE_ACCELERATE`, set by CMake and the Makefile); `use_blas = 0` forces the
   portable loop, so the tests cover both.
 - `src/core/geo.c`: WKB points, geographic CRSs, longitude/latitude to unit vectors, great-circle
