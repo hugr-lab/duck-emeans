@@ -653,7 +653,13 @@ typedef struct {
 	float *scratch;          // vectors: per part, the kernel's scratch, then one row as floats
 	int64_t part_floats;
 	int32_t *labels;
+	void *query;  // asked every LABEL_CHECK_ROWS rows whether the query was interrupted (emeans_query.h)
+	int *stopped; // per part: set when it stopped for an interrupt (one slot each, so parts write no shared flag)
 } label_job;
+
+// Rows labelled between interrupt checks: CLAUDE.md asks a check of every loop over the rows, and a block of 64 rows
+// against 1,024 centroids on the sphere takes a few milliseconds.
+#define LABEL_CHECK_ROWS 64
 
 // Labels as emeans_assign_point gives them for emeans_agg's centroids: Euclidean on (x, y), in double.
 static void planar_rows(const label_job *job, int64_t lo, int64_t hi) {
@@ -701,15 +707,25 @@ static void vector_rows(const label_job *job, int64_t lo, int64_t hi, float *scr
 	}
 }
 
-static void label_part(void *arg, int part, int parts) {
-	const label_job *job = arg;
-	int64_t lo = job->s->n * part / parts, hi = job->s->n * (part + 1) / parts;
+static void label_rows(const label_job *job, int part, int64_t lo, int64_t hi) {
 	if (!job->s->geometry) {
 		vector_rows(job, lo, hi, job->scratch + part * job->part_floats);
 	} else if (job->s->geographic) {
 		geographic_rows(job, lo, hi);
 	} else {
 		planar_rows(job, lo, hi);
+	}
+}
+
+static void label_part(void *arg, int part, int parts) {
+	const label_job *job = arg;
+	int64_t hi = job->s->n * (part + 1) / parts;
+	for (int64_t lo = job->s->n * part / parts; lo < hi; lo += LABEL_CHECK_ROWS) {
+		if (emeans_query_interrupted(job->query)) {
+			job->stopped[part] = 1;
+			return;
+		}
+		label_rows(job, part, lo, hi - lo < LABEL_CHECK_ROWS ? hi : lo + LABEL_CHECK_ROWS);
 	}
 }
 
@@ -764,10 +780,30 @@ static int label_points(label_job *job, const layout *l, const float *c, int par
 	return rc;
 }
 
-static int label_state(const agg_state *s, const layout *l, const float *c, int threads, int32_t *labels, char *err) {
-	label_job job = {s, NULL, NULL, NULL, 0, labels};
-	int parts = label_parts(s, threads);
-	return s->geometry ? label_points(&job, l, c, parts, err) : label_vectors(&job, c, parts, err);
+// Whether any part stopped for an interrupt.
+static int any_stopped(const int *stopped, int parts) {
+	int any = 0;
+	for (int p = 0; p < parts; p++) {
+		any |= stopped[p];
+	}
+	return any;
+}
+
+// The labels, or 1 with err: out of memory, or interrupted (the caller asks emeans_query_interrupted which).
+static int label_state(const agg_state *s, const layout *l, const float *c, const emeans_agg_context *ctx,
+                       int32_t *labels, char *err) {
+	int parts = label_parts(s, ctx->threads);
+	int *stopped = calloc((size_t)parts, sizeof(int));
+	if (!stopped) {
+		return emeans_error(err, "out of memory");
+	}
+	label_job job = {s, NULL, NULL, NULL, 0, labels, ctx->query, stopped};
+	int rc = s->geometry ? label_points(&job, l, c, parts, err) : label_vectors(&job, c, parts, err);
+	if (rc == 0 && any_stopped(stopped, parts)) {
+		rc = emeans_error(err, "interrupted while labelling");
+	}
+	free(stopped);
+	return rc;
 }
 
 int64_t emeans_points_count(const void *state) {
@@ -788,7 +824,7 @@ int emeans_points_label(void *state, const emeans_agg_context *c, int32_t *label
 	emeans_output out;
 	// make_layout reads the points, so after the pin
 	int rc = make_layout(s, s->geometry, &l, err) || fit_model(s, c, &l, &b, &out, err) ||
-	         label_state(s, &l, b.c, c->threads, labels, err);
+	         label_state(s, &l, b.c, c, labels, err);
 	free_fit(&b);
 	unpin_all(&pins);
 	return rc;
