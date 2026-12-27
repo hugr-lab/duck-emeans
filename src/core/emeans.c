@@ -43,7 +43,7 @@ typedef struct {
 	int32_t *touched;     // clusters with n_j > 0 in the current batch, k
 	int32_t *targets;     // dead clusters at a revival, k
 	float *unit;          // spherical: the centroid directions, k x d
-	float *scratch;       // the kernel's scratch, one block per thread
+	float *scratch;       // the kernel's scratch, one block per part of a batch (batch_parts), not per thread
 	emeans_kernel kernel; // ct (d x k) and bias (k) of the assignment centroids
 } workspace;
 
@@ -53,7 +53,7 @@ typedef struct {
 	uint32_t seed;
 	int spherical;
 	int threads;
-	int64_t scratch_floats; // per thread
+	int64_t scratch_floats; // per part of a batch
 	int64_t perm_len;       // rows in ws.perm: n, or B when streaming
 	int64_t min_len;        // rows in ws.min_dist: n, or 0 when streaming
 	int64_t nearest_len;    // rows in ws.nearest: n with k-means++ seeding, else 0
@@ -174,10 +174,14 @@ static int prepare(run_state *s, const emeans_params *p, char *err) {
 	return rc;
 }
 
-// Ordered by alignment: 8-byte arrays, the 16-byte keys, then the 4-byte arrays.
+static int batch_parts(const run_state *s, int64_t count);
+
+// Ordered by alignment: 8-byte arrays, the 16-byte keys, then the 4-byte arrays. The kernel's scratch is one block
+// per part a batch of b rows splits into (assign_part), not per thread: a small fit, one of many in a GROUP BY,
+// would otherwise zero emeans_threads blocks it never touches.
 static double workspace_bytes(const run_state *s, int64_t b) {
 	double k = (double)s->k, kd = k * (double)s->d;
-	double scratch = (double)s->threads * (double)s->scratch_floats;
+	double scratch = (double)batch_parts(s, b) * (double)s->scratch_floats;
 	double per_row = 8.0 * ((double)s->perm_len + (double)s->min_len) + 4.0 * (double)s->nearest_len;
 	return 8.0 * (2.0 * kd + 2.0 * k + (double)b) + 8.0 * 2.0 * k + per_row + (double)sizeof(donor_key) * k +
 	       4.0 * ((double)b + 2.0 * k) + 4.0 * (2.0 * kd + scratch + (double)s->row_floats) + 4.0 * (kd + k);
@@ -239,7 +243,7 @@ static int workspace_alloc(run_state *s, int64_t b, char *err) {
 	ws->touched = carve(&cursor, k, sizeof(int32_t));
 	ws->targets = carve(&cursor, k, sizeof(int32_t));
 	ws->unit = carve(&cursor, k * d, sizeof(float));
-	ws->scratch = carve(&cursor, s->threads * s->scratch_floats, sizeof(float));
+	ws->scratch = carve(&cursor, batch_parts(s, b) * s->scratch_floats, sizeof(float));
 	ws->rows = carve(&cursor, s->row_floats, sizeof(float));
 	float *ct = carve(&cursor, k * d, sizeof(float));
 	float *bias = carve(&cursor, k, sizeof(float));
