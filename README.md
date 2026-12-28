@@ -55,26 +55,10 @@ like the reference they do not normalise the vectors, so pass unit vectors. Cent
 vectors' own shape: `FLOAT[384][]` for a list of `FLOAT[384]` (or any fixed-size numeric array), else
 `FLOAT[][]`.
 
-Install it from our extension repository (DuckDB 2.0 or newer):
-
-```sql
-SET allow_extension_repositories = 'allowed';
-CREATE EXTENSION REPOSITORY hugr WITH PREFIX 'https://extensions.hugr-lab.com/stable';
-INSTALL emeans FROM hugr;
-LOAD emeans FROM hugr;
-```
-
-Or from DuckDB's community repository:
-
 ```sql
 INSTALL emeans FROM community;
 LOAD emeans;
-```
 
-Release candidates and early access builds are available only from our repository, and only when you ask for
-their version explicitly. The community repository has the latest accepted release.
-
-```sql
 -- Cluster every document's chunks into 8 topics, then label each chunk with its topic
 CREATE TABLE topics AS
 SELECT doc_id, emeans(list(embedding ORDER BY chunk_id), 8, 2.0) AS r
@@ -83,6 +67,9 @@ FROM chunks GROUP BY doc_id;
 SELECT c.doc_id, c.chunk_id, (emeans_assign(c.embedding, t.r.centroids)).label AS topic
 FROM chunks c JOIN topics t USING (doc_id);
 ```
+
+The community repository has the latest accepted release. For builds of the main branch, see
+[Early builds](https://hugr-lab.github.io/duck-emeans/getting-started/#early-builds).
 
 ## Spatial clustering
 
