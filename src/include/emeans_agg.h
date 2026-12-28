@@ -26,6 +26,8 @@ typedef struct {
 	// emeans_cluster_id: the scheduler's workers with rows of the partition wait for its fit, so they cannot run
 	// its tasks.
 	int own_threads;
+	// Owns the points' blocks until the query ends. NULL when the states are always freed (emeans_cluster_id).
+	emeans_blocks *owner;
 } emeans_agg_context;
 
 size_t emeans_points_size(void);

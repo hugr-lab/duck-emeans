@@ -68,6 +68,8 @@ Use `rtk` as a command prefix in this environment (see the user's global instruc
   `emeans()`/`emeans_spherical()` (bind: x as `LIST(ANY)`, `FLOAT[d][]` centroids for arrays) and
   `emeans_agg.cpp` the aggregate, both over the C code in `src/functions`; `emeans_mem.cpp` backs
   `emeans_mem.h` with the buffer manager (every row-sized buffer in `src/functions` comes from there);
+  the blocks of `emeans_agg`'s states belong to the query (`emeans_block_own`), as DuckDB does not destroy a
+  window's frame states after an error;
   `emeans_window.cpp` is `emeans_cluster_id`, a DuckDB `WindowFunction` that fits each partition with
   `emeans_agg`'s C code through `emeans_agg.h`. It must stay a `WindowFunction`: a window-only
   aggregate is rewritten into a GROUP BY by the window self-join optimizer and fails.

@@ -4,19 +4,106 @@
 
 #include "duckdb.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 
-#include <cstdio>
+#include "emeans_mem.hpp"
 
-extern "C" {
-#include "emeans_mem.h"
-}
+#include <cstdio>
+#include <functional>
+#include <mutex>
+#include <thread>
+
+class BlockList;
 
 struct emeans_block {
 	duckdb::BufferManager &manager;
 	duckdb::shared_ptr<duckdb::BlockHandle> block;
 	duckdb::BufferHandle pin;
+	// The list of the owning query that the block is on, and its neighbours there.
+	BlockList *list = nullptr;
+	emeans_block *prev = nullptr;
+	emeans_block *next = nullptr;
 };
+
+// Blocks of one query, on a list through the blocks.
+class BlockList {
+public:
+	void Add(emeans_block *b) {
+		std::lock_guard<std::mutex> guard(lock);
+		b->list = this;
+		b->next = first;
+		if (first) {
+			first->prev = b;
+		}
+		first = b;
+	}
+
+	void Remove(emeans_block *b) {
+		std::lock_guard<std::mutex> guard(lock);
+		(b->prev ? b->prev->next : first) = b->next;
+		if (b->next) {
+			b->next->prev = b->prev;
+		}
+	}
+
+	// Gives back the blocks' memory and takes them off the list; the emeans_blocks stay valid to free.
+	void Release() {
+		std::lock_guard<std::mutex> guard(lock);
+		while (first) {
+			auto b = first;
+			first = b->next;
+			b->list = nullptr;
+			b->prev = b->next = nullptr;
+			b->pin.Destroy();
+			b->block.reset();
+		}
+	}
+
+private:
+	std::mutex lock;
+	emeans_block *first = nullptr;
+	char padding[128]; // keeps the next list's lock off this one's cache line
+};
+
+// The blocks of the connection's running query. DuckDB calls QueryEnd once the query's tasks have finished, so no
+// callback is using a block then. A prepared statement's plan may keep its states for longer, and frees their blocks
+// later: so QueryEnd gives back the memory and leaves the emeans_block itself (about a hundred bytes, which stay
+// behind for a state that DuckDB never destroys).
+struct emeans_blocks : public duckdb::ClientContextState {
+	~emeans_blocks() override {
+		ReleaseAll();
+	}
+	void QueryEnd() override {
+		ReleaseAll();
+	}
+
+	// A thread adds to a list of its own, or nearly: with one list, a GROUP BY of many small groups on 16 threads
+	// took twice as long, waiting for its lock.
+	void Add(emeans_block *b) {
+		lists[std::hash<std::thread::id>()(std::this_thread::get_id()) % N_LISTS].Add(b);
+	}
+
+private:
+	static constexpr size_t N_LISTS = 61; // prime, as thread ids may be aligned addresses
+
+	void ReleaseAll() {
+		for (auto &list : lists) {
+			list.Release();
+		}
+	}
+
+	BlockList lists[N_LISTS];
+};
+
+namespace duckdb {
+
+emeans_blocks *QueryBlocks(ClientContext &context) {
+	return context.registered_state->GetOrCreate<emeans_blocks>("emeans_blocks").get();
+}
+
+} // namespace duckdb
 
 static void set_error(char *err, std::exception &e) {
 	std::snprintf(err, EMEANS_ERR_LEN, "%s", duckdb::ErrorData(e).RawMessage().c_str());
@@ -68,7 +155,16 @@ extern "C" int emeans_block_read(const emeans_block *b, emeans_read_fn fn, void 
 }
 
 extern "C" void emeans_block_free(emeans_block *b) {
+	if (b && b->list) {
+		b->list->Remove(b);
+	}
 	delete b;
+}
+
+extern "C" void emeans_block_own(emeans_blocks *owner, emeans_block *b) {
+	if (owner) {
+		owner->Add(b);
+	}
 }
 
 static void *alloc_workspace(void *ctx, size_t bytes, void **handle, char *err) {
