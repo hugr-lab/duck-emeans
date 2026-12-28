@@ -16,14 +16,18 @@ laws ([Bessa et al., arXiv 2611.09501](https://arxiv.org/abs/2611.09501); refere
 reports Lloyd's 25-epoch loss beaten in 1.4 to 2.6 epochs.
 
 ```sql
-INSTALL emeans FROM community;
-LOAD emeans;
+SET allow_extension_repositories = 'allowed';
+CREATE EXTENSION REPOSITORY hugr WITH PREFIX 'https://extensions.hugr-lab.com/stable';
+INSTALL emeans FROM hugr;
+LOAD emeans FROM hugr;
 
 -- Two unit squares; each centroid ends at the mean of its square's four corners
 SELECT list_sort((emeans([[0, 0], [0, 1], [1, 0], [1, 1],
                           [10, 10], [10, 11], [11, 10], [11, 11]], 2)).centroids);
 -- [[0.5, 0.5], [10.5, 10.5]]
 ```
+
+It is also a community extension: see [Install](./getting-started.md#install).
 
 → **[Getting Started](./getting-started.md)** · **[SQL functions](./functions/emeans.md)** ·
 **[Playground](https://hugr-lab.github.io/duck-emeans/demo/playground.html)**

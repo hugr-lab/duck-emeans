@@ -7,10 +7,27 @@ sidebar_position: 2
 
 ### Install
 
+From our extension repository, in DuckDB 2.0 or newer:
+
+```sql
+SET allow_extension_repositories = 'allowed';
+CREATE EXTENSION REPOSITORY hugr WITH PREFIX 'https://extensions.hugr-lab.com/stable';
+INSTALL emeans FROM hugr;
+LOAD emeans FROM hugr;
+```
+
+DuckDB remembers the repository, so later sessions need only `LOAD emeans FROM hugr`. Keep the `FROM hugr`: a plain
+`LOAD emeans` does not find an extension installed from our repository.
+
+Or from DuckDB's community repository:
+
 ```sql
 INSTALL emeans FROM community;
 LOAD emeans;
 ```
+
+Release candidates and early access builds are available only from our repository, and only when you ask for
+their version explicitly. The community repository has the latest accepted release.
 
 The extension is one of [DuckDB's community extensions](https://duckdb.org/community_extensions/), built
 for DuckDB 2.0 on every platform DuckDB builds extensions for: Linux (x86-64 and arm64, glibc and musl),
