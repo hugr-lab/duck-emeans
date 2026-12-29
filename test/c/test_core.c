@@ -1050,6 +1050,47 @@ static void test_seed_blocks(void) {
 	CHECK(emeans_seed_blocks_draw(&sb, 11) == 2, "past the total");
 }
 
+// emeans_seed_blocks_draw over many blocks: a target halfway into row q's weight, counting the rows in kd order from
+// the start, lands on row q (the original row, order[q]). Rows at the start and at the end of every block are where
+// the draw passes from one block's sum to the next. The weights are recomputed here from the two centroids, not read
+// from the blocks, and a target halfway into a weight is clear of the rounding at the boundaries. Rows with no weight
+// (on a centroid) are never the answer.
+static void test_seed_blocks_draw_across_blocks(void) {
+	enum { N = 640, D = 2 };
+	static float x[N * D], box[2 * D * N];
+	static int64_t order[N], start[N + 1];
+	static double min_dist[N], mx[N], sum[N], w[N];
+	uint64_t st = 21;
+	for (int i = 0; i < N * D; i++) {
+		x[i] = (float)lcg01(&st) * 100.0f;
+	}
+	emeans_seed_blocks sb = {x, N, D, order, start, min_dist, mx, sum, box, 0, NULL, NULL, 0};
+	emeans_seed_blocks_prepare(&sb);
+	CHECK(sb.blocks >= 10, "%lld blocks for %d rows", (long long)sb.blocks, N);
+	const float *c0 = x + 5 * D, *c1 = x + 400 * D; // two rows as centroids: their own weight is 0
+	emeans_seed_blocks_update(&sb, c0, 1);
+	emeans_seed_blocks_update(&sb, c1, 0);
+	for (int64_t q = 0; q < N; q++) {
+		const float *r = x + order[q] * D;
+		double a0 = emeans_sq_dist(r, c0, D), a1 = emeans_sq_dist(r, c1, D);
+		w[q] = a1 < a0 ? a1 : a0;
+	}
+	int64_t wrong = 0, tried = 0;
+	double before = 0; // the weight of the rows before q in kd order
+	for (int64_t b = 0, q = 0; b < sb.blocks; b++) {
+		for (; q < start[b + 1]; q++) {
+			int edge = q == start[b] || q == start[b + 1] - 1 || q % 37 == 0;
+			if (edge && w[q] > 0) {
+				wrong += emeans_seed_blocks_draw(&sb, before + 0.5 * w[q]) != order[q];
+				tried++;
+			}
+			before += w[q];
+		}
+	}
+	CHECK(wrong == 0 && tried >= 2 * sb.blocks - 2, "%lld of %lld draws landed elsewhere", (long long)wrong,
+	      (long long)tried);
+}
+
 // emeans_seed_blocks_prepare stops when asked: on a range of 65,536 rows or more before it is split (the root of 70,000
 // rows here, so no leaf is cut), and while the boxes are drawn (at block 0, for 100 rows). The blocks are then marked
 // stopped.
@@ -1673,6 +1714,7 @@ int main(void) {
 	test_seed_blocks();
 	test_kmeans_plus_plus_blocks();
 	test_kmeans_plus_plus_wide();
+	test_seed_blocks_draw_across_blocks();
 	test_seed_blocks_interrupted();
 	test_normalize();
 	test_fit_spherical();
