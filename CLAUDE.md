@@ -58,9 +58,11 @@ Use `rtk` as a command prefix in this environment (see the user's global instruc
   `cblas_sgemm` (`EMEANS_USE_ACCELERATE`, set by CMake and the Makefile); `use_blas = 0` forces the
   portable loop, so the tests cover both.
 - `src/core/spatial.c`: for points (d <= 3), the kd order, the exact kd-tree nearest centroid that labels
-  `emeans_agg`/`emeans_cluster_id` rows, and `emeans_seed_blocks`, k-means++ over blocks of rows with
-  bounding boxes. A bound only rules something out after lowering it by `EMEANS_BOUND_MARGIN`, so rounding
-  never changes a label or a min_dist (test_kdtree_nearest, test_seed_blocks).
+  `emeans_agg`/`emeans_cluster_id` rows (in parts, as the labels' threads split them), and `emeans_seed_blocks`,
+  k-means++ over blocks of rows with bounding boxes, used for d <= 3 at k >= 128 (`SEED_BLOCKS_MIN_K`; below it the
+  full pass is faster). A bound only rules something out after lowering it by `EMEANS_BOUND_MARGIN`, so rounding
+  never changes a label or a min_dist (test_kdtree_nearest, test_seed_blocks). Ordering the rows asks the query's
+  interrupt callback on ranges of 65,536 rows or more.
 - `src/core/geo.c`: WKB points, geographic CRSs, longitude/latitude to unit vectors, great-circle
   distance, the row sort. `src/functions/emeans_agg.c` (aggregate) and `emeans_geo.c`
   (`emeans_assign_point`) take the point as ANY: a GEOMETRY parameter would cast `GEOMETRY('OGC:CRS84')`

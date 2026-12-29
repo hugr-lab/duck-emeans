@@ -1011,7 +1011,7 @@ static int64_t seed_blocks_disagreements(int64_t d, uint64_t seed) {
 	for (int64_t i = 0; i < N * d; i++) {
 		x[i] = i % 5 == 0 && i >= d ? x[i - d] : (float)(floor(lcg01(&st) * 4.0) * 10.0 + lcg01(&st));
 	}
-	emeans_seed_blocks sb = {x, N, d, order, start, min_dist, mx, sum, box, 0};
+	emeans_seed_blocks sb = {x, N, d, order, start, min_dist, mx, sum, box, 0, NULL, NULL, 0};
 	emeans_seed_blocks_prepare(&sb);
 	int64_t bad = sb.blocks > emeans_seed_blocks_room(N);
 	for (int64_t j = 0; j < J; j++) {
@@ -1042,12 +1042,50 @@ static void test_seed_blocks(void) {
 	float x[3] = {0, 1, 3}, c[1] = {0}, box[2];
 	int64_t order[3], start[2];
 	double min_dist[3], mx[1], sum[1];
-	emeans_seed_blocks sb = {x, 3, 1, order, start, min_dist, mx, sum, box, 0};
+	emeans_seed_blocks sb = {x, 3, 1, order, start, min_dist, mx, sum, box, 0, NULL, NULL, 0};
 	emeans_seed_blocks_prepare(&sb);
 	CHECK(emeans_seed_blocks_update(&sb, c, 1) == 10, "total");
 	CHECK(emeans_seed_blocks_draw(&sb, 1e-300) == 1 && emeans_seed_blocks_draw(&sb, 1) == 1, "first weighted row");
 	CHECK(emeans_seed_blocks_draw(&sb, 1.5) == 2 && emeans_seed_blocks_draw(&sb, 10) == 2, "last row");
 	CHECK(emeans_seed_blocks_draw(&sb, 11) == 2, "past the total");
+}
+
+// emeans_seed_blocks_prepare stops when asked: on a range of 65,536 rows or more before it is split (the root of 70,000
+// rows here, so no leaf is cut), and while the boxes are drawn (at block 0, for 100 rows). The blocks are then marked
+// stopped.
+static int always(void *ctx) {
+	(void)ctx;
+	return 1;
+}
+
+static void test_seed_blocks_interrupted(void) {
+	enum { N = 70000 };
+	static float x[N * 2];
+	static int64_t order[N], start[N + 1];
+	static double min_dist[N], mx[N], sum[N];
+	static float box[2 * 2 * N];
+	uint64_t st = 9;
+	for (int i = 0; i < N * 2; i++) {
+		x[i] = (float)lcg01(&st);
+	}
+	emeans_seed_blocks big = {x, N, 2, order, start, min_dist, mx, sum, box, 0, always, NULL, 0};
+	emeans_seed_blocks_prepare(&big);
+	CHECK(big.stopped && big.blocks == 0, "70,000 rows: stopped %d, %lld blocks", big.stopped, (long long)big.blocks);
+	emeans_seed_blocks small = {x, 100, 2, order, start, min_dist, mx, sum, box, 0, always, NULL, 0};
+	emeans_seed_blocks_prepare(&small);
+	CHECK(small.stopped, "100 rows: not stopped while boxing");
+	emeans_seed_blocks never = {x, 100, 2, order, start, min_dist, mx, sum, box, 0, NULL, NULL, 0};
+	emeans_seed_blocks_prepare(&never);
+	CHECK(!never.stopped && never.blocks == 2, "no callback: %lld blocks", (long long)never.blocks);
+	// The fit on blocks (d = 2, k = 128 >= SEED_BLOCKS_MIN_K) returns EMEANS_INTERRUPTED: 1,000 rows (fit_result
+	// holds 8,192 labels), so the order completes and the boxes stop at block 0.
+	emeans_params p;
+	emeans_default_params(&p);
+	p.kmeans_plus_plus = 1;
+	p.nepochs = 1;
+	p.interrupted = always;
+	static fit_result r;
+	CHECK(fit(x, 1000, 2, 128, &p, &r) == EMEANS_INTERRUPTED, "fit on blocks: %s", r.err);
 }
 
 static int cmp_float2(const void *a, const void *b) {
@@ -1635,6 +1673,7 @@ int main(void) {
 	test_seed_blocks();
 	test_kmeans_plus_plus_blocks();
 	test_kmeans_plus_plus_wide();
+	test_seed_blocks_interrupted();
 	test_normalize();
 	test_fit_spherical();
 	test_stream_matches_fit();

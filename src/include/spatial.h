@@ -70,6 +70,11 @@ typedef struct {
 	double *sum;      // the sum of min_dist over each block, room
 	float *box;       // each block's box: d lows, then d highs, 2 d room
 	int64_t blocks;   // set by emeans_seed_blocks_prepare
+	// Asked while the rows are put in order and boxed (NULL: never); when it says so, prepare stops early and sets
+	// stopped, and the blocks must not be used.
+	int (*interrupted)(void *ctx);
+	void *interrupt_ctx;
+	int stopped;
 } emeans_seed_blocks;
 
 int64_t emeans_seed_blocks_room(int64_t n);

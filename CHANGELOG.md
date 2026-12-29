@@ -10,11 +10,12 @@
   centroids as the great-circle distance does, so no `atan2` per pair. `emeans_assign_point` chooses by the
   same distances, so the two still agree. On 648,740 Swedish places (Overture), labelling alone: 9× faster
   in SWEREF99 TM at k = 1024, 145× on the sphere.
-- k-means++ on points (`emeans_agg`, `emeans_cluster_id`) revisits only the blocks of rows a new centroid
-  can change: the rows are put in kd order in blocks of 64 with bounding boxes, and each row's distance to
-  its nearest seed is exactly what the full pass gave. `emeans_agg` at k = 4096 on the same data: 4.3 s,
-  was 14.7 s. The draw walks the rows in kd order, so a given seed now picks other start centroids than
-  0.1.1 did (with the same distribution); results stay the same for the same seed on any thread count.
+- k-means++ on points (`emeans_agg`, `emeans_cluster_id`) at k >= 128 revisits only the blocks of rows a new
+  centroid can change: the rows are put in kd order in blocks of 64 with bounding boxes, and each row's distance to
+  its nearest seed is exactly what the full pass gave. `emeans_agg` at k = 4096 on the same data: 4.3 s, was 14.7 s.
+  Below k = 128 the full pass is faster and is kept. On the blocks the draw walks the rows in kd order, so for d <= 3
+  and k >= 128 a given seed now picks other start centroids than 0.1.1 did (with the same distribution); results
+  stay the same for the same seed on any thread count.
 - `emeans_agg(points, k [, nepochs [, seed]])`, an aggregate (and window function) over POINT geometries or
   vectors, and `emeans_assign_point(point, centroids)`: k-means on maps in the manner of PostGIS's
   `ST_ClusterKMeans`. Geographic CRSs are clustered on the sphere (antimeridian and poles included) with

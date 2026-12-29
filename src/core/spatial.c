@@ -89,9 +89,24 @@ typedef struct {
 	double *split;
 	int64_t *starts;
 	int64_t leaves;
+	int (*interrupted)(void *ctx); // NULL: never asked
+	void *interrupt_ctx;
+	int stopped; // interrupted: the order and the leaves are incomplete
 } kd_build;
 
+// Ranges of at least this many rows ask whether the query was interrupted before they are split: ordering 10^8
+// rows takes tens of seconds, a range of 2^16 well under a millisecond.
+#define KD_CHECK_ROWS 65536
+
+static int kd_interrupted(kd_build *b, int64_t lo, int64_t hi) {
+	b->stopped = b->stopped || (hi - lo >= KD_CHECK_ROWS && b->interrupted && b->interrupted(b->interrupt_ctx));
+	return b->stopped;
+}
+
 static void build_range(kd_build *b, int64_t lo, int64_t hi, int64_t node) {
+	if (kd_interrupted(b, lo, hi)) {
+		return;
+	}
 	if (hi - lo <= b->leaf) {
 		if (b->starts) {
 			b->starts[b->leaves] = lo;
@@ -127,7 +142,7 @@ int64_t emeans_kd_max_leaves(int64_t n, int64_t leaf) {
 
 int64_t emeans_kd_order(emeans_coords c, int64_t *idx, int64_t n, int64_t leaf, int8_t *axis, double *split,
                         int64_t *starts) {
-	kd_build b = {c, idx, leaf, axis, split, starts, 0};
+	kd_build b = {c, idx, leaf, axis, split, starts, 0, NULL, NULL, 0};
 	build_range(&b, 0, n, 1);
 	if (starts) {
 		starts[b.leaves] = n;
@@ -234,13 +249,25 @@ static void block_box(emeans_seed_blocks *sb, int64_t b) {
 	}
 }
 
+// Blocks boxed between interrupt checks.
+#define BOX_CHECK_BLOCKS 4096
+
+static int boxes_interrupted(const emeans_seed_blocks *sb, int64_t b) {
+	return b % BOX_CHECK_BLOCKS == 0 && sb->interrupted && sb->interrupted(sb->interrupt_ctx);
+}
+
 void emeans_seed_blocks_prepare(emeans_seed_blocks *sb) {
 	for (int64_t i = 0; i < sb->n; i++) {
 		sb->order[i] = i;
 	}
-	sb->blocks = emeans_kd_order((emeans_coords) {sb->x, NULL, sb->d}, sb->order, sb->n, SEED_LEAF, NULL, NULL,
-	                             sb->start);
-	for (int64_t b = 0; b < sb->blocks; b++) {
+	kd_build k = {{sb->x, NULL, sb->d}, sb->order, SEED_LEAF, NULL, NULL, sb->start, 0, sb->interrupted,
+	              sb->interrupt_ctx, 0};
+	build_range(&k, 0, sb->n, 1);
+	sb->start[k.leaves] = sb->n;
+	sb->blocks = k.leaves;
+	sb->stopped = k.stopped;
+	for (int64_t b = 0; !sb->stopped && b < sb->blocks; b++) {
+		sb->stopped = boxes_interrupted(sb, b);
 		block_box(sb, b);
 	}
 }

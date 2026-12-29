@@ -711,7 +711,8 @@ static int64_t weighted_row(run_state *s, emeans_rng *rng, double total) {
 // rows in kd order, so a seed picks other rows than the full pass does.
 static emeans_seed_blocks seed_blocks(run_state *s) {
 	return (emeans_seed_blocks) {s->x,           s->n,           s->d,           s->ws.seed_order, s->ws.seed_start,
-	                             s->ws.min_dist, s->ws.seed_max, s->ws.seed_sum, s->ws.seed_box,  0};
+	                             s->ws.min_dist, s->ws.seed_max, s->ws.seed_sum, s->ws.seed_box,  0,
+	                             s->params->interrupted, s->params->interrupt_ctx, 0};
 }
 
 static int64_t seed_draw(const emeans_seed_blocks *sb, emeans_rng *rng, double total) {
@@ -724,6 +725,10 @@ static int64_t seed_draw(const emeans_seed_blocks *sb, emeans_rng *rng, double t
 static void init_plus_plus_blocks(run_state *s, emeans_rng *rng) {
 	emeans_seed_blocks sb = seed_blocks(s);
 	emeans_seed_blocks_prepare(&sb);
+	if (sb.stopped || stopping(s)) {
+		s->stopped = 1;
+		return;
+	}
 	copy_row(s, 0, (int64_t)emeans_rng_below(rng, (uint64_t)s->n));
 	double total = emeans_seed_blocks_update(&sb, s->out->centroids, 1);
 	for (int64_t j = 1; j < s->k && !stopping(s); j++) {
@@ -835,11 +840,17 @@ static int clamp_threads(int threads) {
 	return threads < 1 ? 1 : (threads > EMEANS_MAX_THREADS ? EMEANS_MAX_THREADS : threads);
 }
 
-// k-means++ runs on blocks for points (d <= 3) when it runs at all.
+// Below this k the full pass is faster than ordering the rows into blocks first: on 1M 2-D points on one thread,
+// 0.21 s against 0.28 s at k = 64 and 0.68 s against 0.43 s at k = 256 (VGSML, #38).
+#define SEED_BLOCKS_MIN_K 128
+
+// k-means++ runs on blocks for points (d <= 3) at k >= SEED_BLOCKS_MIN_K when it runs at all; the full pass's
+// nearest array (the triangle-inequality skip, #39) is then not needed.
 static void plan_seed_blocks(run_state *s, const emeans_params *p) {
-	if (p->kmeans_plus_plus && !p->init && s->d <= 3) {
+	if (p->kmeans_plus_plus && !p->init && s->d <= 3 && s->k >= SEED_BLOCKS_MIN_K) {
 		s->seed_rows = s->n;
 		s->seed_blocks = emeans_seed_blocks_room(s->n);
+		s->nearest_len = 0;
 	}
 }
 
