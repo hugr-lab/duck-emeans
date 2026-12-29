@@ -757,20 +757,26 @@ static double *unit_centroids(const double *c, int64_t k) {
 	return q;
 }
 
+// The kd-tree over job->q (2 coordinates, or 3 on the sphere), built once, then the parts' lookups in it.
+static int label_with_tree(label_job *job, int parts, char *err) {
+	emeans_kdtree tree;
+	if (emeans_kdtree_build(&tree, job->q, job->s->k, job->s->geographic ? 3 : 2, err)) {
+		return 1;
+	}
+	job->tree = &tree;
+	emeans_parallel_for(label_part, job, parts);
+	emeans_kdtree_free(&tree);
+	return 0;
+}
+
 static int label_points(label_job *job, const layout *l, const float *c, int parts, char *err) {
 	int64_t cols;
 	double *centroids = output_centroids(job->s, l, c, &cols);
 	double *q = centroids && job->s->geographic ? unit_centroids(centroids, job->s->k) : NULL;
 	int rc = !centroids || (job->s->geographic && !q) ? emeans_error(err, "out of memory") : 0;
-	emeans_kdtree tree;
 	if (rc == 0) {
 		job->q = job->s->geographic ? q : centroids;
-		rc = emeans_kdtree_build(&tree, job->q, job->s->k, job->s->geographic ? 3 : 2, err);
-	}
-	if (rc == 0) {
-		job->tree = &tree;
-		emeans_parallel_for(label_part, job, parts);
-		emeans_kdtree_free(&tree);
+		rc = label_with_tree(job, parts, err);
 	}
 	free(q);
 	free(centroids);
