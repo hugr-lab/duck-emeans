@@ -8,20 +8,24 @@
 #include "duckdb/parallel/task_executor.hpp"
 #include "emeans_query.hpp"
 
+#include <atomic>
+
 extern "C" {
 #include "emeans_query.h"
 }
 
 namespace {
 
-// One part of a batch as a task of the executor.
+// One part of a batch as a task of the executor; done once it has run.
 class PartTask : public duckdb::BaseExecutorTask {
 public:
-	PartTask(duckdb::TaskExecutor &executor, emeans_task_fn fn, void *arg, int part, int parts)
-	    : BaseExecutorTask(executor), fn(fn), arg(arg), part(part), parts(parts) {
+	PartTask(duckdb::TaskExecutor &executor, emeans_task_fn fn, void *arg, int part, int parts,
+	         std::atomic<bool> &done)
+	    : BaseExecutorTask(executor), fn(fn), arg(arg), part(part), parts(parts), done(done) {
 	}
 	void ExecuteTask() override {
 		fn(arg, part, parts);
+		done = true;
 	}
 	std::string TaskType() const override {
 		return "EmeansBatchPart";
@@ -31,7 +35,22 @@ private:
 	emeans_task_fn fn;
 	void *arg;
 	int part, parts;
+	std::atomic<bool> &done;
 };
+
+// The parts of a batch whose tasks have not run, for the fallback of emeans_query_parallel.
+struct Unfinished {
+	emeans_task_fn fn;
+	void *arg;
+	const std::atomic<bool> *done;
+};
+
+void RunUnfinished(void *arg, int part, int parts) {
+	auto u = static_cast<Unfinished *>(arg);
+	if (!u->done[part]) {
+		u->fn(u->arg, part, parts);
+	}
+}
 
 } // namespace
 
@@ -74,19 +93,23 @@ void ThrowInterrupted(void *query) {
 
 // The parts do no allocation and cannot fail, so WorkOnTasks has no error to rethrow; if scheduling
 // itself throws, the caller (a C function) must not see the exception, and the parts run here instead.
+// By then the executor's destructor has cancelled the queued parts and waited for the running ones, so
+// only the parts that have not run are run: a part may not be repeatable (emeans_params.parallel).
 extern "C" void emeans_query_parallel(void *query, emeans_task_fn fn, void *arg, int parts) {
-	if (!query) {
+	if (!query || parts > EMEANS_MAX_THREADS) {
 		emeans_parallel_for(fn, arg, parts);
 		return;
 	}
+	std::atomic<bool> done[EMEANS_MAX_THREADS] = {};
 	try {
 		duckdb::TaskExecutor executor(*static_cast<duckdb::ClientContext *>(query));
 		for (int part = 0; part < parts; part++) {
-			executor.ScheduleTask(duckdb::make_uniq<PartTask>(executor, fn, arg, part, parts));
+			executor.ScheduleTask(duckdb::make_uniq<PartTask>(executor, fn, arg, part, parts, done[part]));
 		}
 		executor.WorkOnTasks();
 	} catch (...) {
-		emeans_parallel_for(fn, arg, parts);
+		Unfinished unfinished {fn, arg, done};
+		emeans_parallel_for(RunUnfinished, &unfinished, parts);
 	}
 }
 

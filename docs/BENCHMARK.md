@@ -54,8 +54,9 @@ final objective of each:
 
 At these dimensions FAISS's Lloyd is the fastest, because each of its iterations is one large sgemm over
 all rows, but after 25 iterations its objective is 4% to 6% worse than either e-means after 2 epochs.
-Threads help `emeans()` less here: the assignment is split, but the per-batch accumulation and the
-centroid updates, which grow with d, run on one thread.
+Threads helped `emeans()` less here: the assignment was split, but the per-batch accumulation and the
+centroid updates, which grow with d, ran on one thread. Since 2026-12-29 they are split by ranges of
+clusters too (Performance history, below); these rows have not been measured again.
 
 NumpyEmeans and Lloyd ran with FAISS's default of 18 OpenMP threads; with one OpenMP thread NumpyEmeans
 was about as fast at d = 128 (2.50 s), because its distances go to Accelerate's sgemm, which runs on the
@@ -158,6 +159,11 @@ through BLAS), which changes the seeds.
 
 ### Performance history
 
+- 2026-12-29, the step after the assignment (per-cluster sums, closing sums, EMA update) split by ranges of
+  clusters, each part adding its clusters' rows in row order: 1,000,000 × 128, k = 256, 18 threads,
+  alternating runs against the previous build, best of 5, on a loaded machine (load average 13 to 32):
+  `emeans()` 3.52 → 2.69 s, `emeans_agg` 8.50 → 7.93 s (medians 9.76 → 8.33 s; its k-means++ seeding is
+  most of the rest). `emeans_stream`, points and one thread unchanged within noise. Same results to the bit.
 - 2026-12-20, k-means++ seeding in parts, 8 rows at a time, triangle-inequality skip: `emeans_agg`
   1,000,000 × 128, k = 256, 18 threads 17.7 s → 4.25 s (table above). Same results to the bit.
 - 2026-12-20, list reader looked up once per chunk, Combine without copying: `emeans_agg` 1,000,000 × 128,
