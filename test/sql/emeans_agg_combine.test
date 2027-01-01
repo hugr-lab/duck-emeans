@@ -50,13 +50,14 @@ SELECT count(*), sum(m.r.n) FROM one_grouped o JOIN many_grouped m USING (grp) W
 3	600000
 
 # The combined state's blocks are unpinned between callbacks, so the buffer manager may write them to the
-# temp directory; finalize pins each one back while it reads it. 600,000 x 4 doubles are 19 MB, the float32
-# matrix and its sort buffer 9.6 MB each: under a 40 MB limit on 4 threads, some blocks are spilled.
+# temp directory; finalize pins each one back while it reads it. 600,000 x 4 float32 values are 9.6 MB as
+# stored, the float32 matrix and its sort buffer 9.6 MB each and the labels 2.4 MB: 31.2 MB, so under a 28 MB
+# limit on 4 threads some stored blocks are spilled.
 statement ok
 SET threads = 4;
 
 statement ok
-SET memory_limit = '40MB';
+SET memory_limit = '28MB';
 
 query I
 SELECT one.r = t.r FROM one, (SELECT emeans_agg(v, 5, 1, 11) AS r FROM vecs) t

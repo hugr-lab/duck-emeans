@@ -30,17 +30,19 @@
 
 #define N_FIELDS 7
 
-// Points that Combine took over from another state: a block of n x dim doubles, unpinned between callbacks.
+// Points that Combine took over from another state: a block of n x dim values (value_size), unpinned between
+// callbacks.
 typedef struct {
 	emeans_block *block;
 	int64_t n;
 } agg_part;
 
 // A group's points live in emeans_mem.h blocks, dim values each as given: (x, y) or (longitude, latitude) as
-// doubles, or the vector as the float32 values the list reader gives (value_size). Update appends to the state's own block (own of cap rows); Combine moves the source's
-// blocks onto the target's parts without copying a point, and finalize reads them all into the float32
-// matrix it fits. A callback pins the states it touches and unpins them before it returns, so between
-// callbacks the buffer manager may write the points to temp_directory (pin_list).
+// doubles, or the vector as the float32 values the list reader gives (value_size). Update appends to the
+// state's own block (own of cap rows); Combine moves the source's blocks onto the target's parts without copying
+// a point, and finalize reads them all into the float32 matrix it fits. A callback pins the states it touches
+// and unpins them before it returns, so between callbacks the buffer manager may write the points to
+// temp_directory (pin_list).
 typedef struct {
 	emeans_block *block;
 	void *rows; // the block's data while pinned, NULL otherwise
