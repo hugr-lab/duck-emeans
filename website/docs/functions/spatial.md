@@ -73,7 +73,7 @@ SELECT emeans_assign_point('POINT(18.0 59.35)'::GEOMETRY('OGC:CRS84'), [[18.065,
 - No `max_radius`.
 - A partition's result does not depend on the order of its rows (the points are sorted before clustering).
 - Both functions start from k-means++ seeds, unlike `emeans()`. Large sets of vectors (at least 128 dimensions, 64
-  clusters and 256 MB as float32) start from k-means|| seeds, which take about six passes over the rows instead of up
+  clusters and 1 GB as float32) start from k-means|| seeds, which take about six passes over the rows instead of up
   to one per cluster.
 
 Against PostGIS 3.7 the DuckDB side is as fast on 10,000 points and up to 8.5× faster on more, with clusters

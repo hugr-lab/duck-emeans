@@ -25,7 +25,7 @@
   `threads` setting), with identical results on any number. POSIX threads, Win32 threads, and one thread
   in WASM.
 - `emeans_agg` and `emeans_cluster_id` choose the initial centroids of large sets of vectors (at least 128 dimensions,
-  64 clusters and 2^26 values, 256 MB as float32) by k-means||, in about six passes over the rows instead of up to one
+  64 clusters and 2^28 values, 1 GB as float32) by k-means||, in about six passes over the rows instead of up to one
   per cluster. **Their results for such sets change**, for the same seed too; points and smaller sets keep theirs.
   `emeans_max_work` counts five passes for it, one for k-means++.
 - `emeans_agg` works from disk when a fit does not get the memory it needs, as DuckDB's sorts and joins do (`memory_limit`,

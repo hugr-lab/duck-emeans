@@ -936,10 +936,10 @@ static void test_seed_parallel(void) {
 	CHECK(fit(x, 10, 2, 2, &p, &r) == EMEANS_OK, "%s", r.err);
 }
 
-// The method depends on the sizes alone: k-means|| from 2^26 values (524288 x 128), d = 128 and k = 64 on.
+// The method depends on the sizes alone: k-means|| from 2^28 values (2097152 x 128), d = 128 and k = 64 on.
 static void test_choose_seeding(void) {
-	CHECK(emeans_choose_seeding(524288, 128, 64) == EMEANS_SEED_PARALLEL, "all three reached");
-	CHECK(emeans_choose_seeding(524287, 128, 64) == EMEANS_SEED_PLUS_PLUS, "one row less");
+	CHECK(emeans_choose_seeding(2097152, 128, 64) == EMEANS_SEED_PARALLEL, "all three reached");
+	CHECK(emeans_choose_seeding(2097151, 128, 64) == EMEANS_SEED_PLUS_PLUS, "one row less");
 	CHECK(emeans_choose_seeding(1000000000, 127, 64) == EMEANS_SEED_PLUS_PLUS, "fewer dimensions");
 	CHECK(emeans_choose_seeding(1000000000, 128, 63) == EMEANS_SEED_PLUS_PLUS, "fewer clusters");
 }

@@ -73,8 +73,9 @@ the limit at once fails with DuckDB's out-of-memory error instead of taking the 
   on disk too. The result is the same either way. What must fit in memory is one batch (B × d floats), the centroids
   and 8 bytes per row. One million 128-d vectors (512 MB), k = 16, two epochs: 0.6 s in memory, 5.5 s under
   `memory_limit = '200MB'` on 4 threads.
-  With k = 256: 0.9 to 1.6 s in memory, 3.1 s under 400 MB. Choosing the initial centroids reads large sets of vectors about
-  six times (k-means||), and smaller ones and points up to once per cluster (k-means++).
+  With k = 256 it was 1.7 s in memory and 9.5 s under 400 MB: k-means++, which chooses the initial centroids, reads the
+  rows up to once per cluster. Sets of vectors from 1 GB on use k-means||, which reads them about six times: 2.2 million
+  128-d vectors (1.1 GB), k = 256, took 2.1 to 2.4 s in memory and 5.1 s under 800 MB.
 - **`emeans_stream`** holds a batch (B × d floats) and the centroids, and DuckDB's sort spills each pass.
   See [Streaming](../functions/stream.md#memory).
 - The window forms (`emeans_agg(...) OVER`, `emeans_cluster_id`) fit in the same way, but DuckDB's window operator

@@ -29,7 +29,7 @@
 // From these sizes on (docs/BENCHMARK.md, "k-means|| seeding").
 #define PARALLEL_MIN_D 128
 #define PARALLEL_MIN_K 64
-#define PARALLEL_MIN_FLOATS 67108864.0 // n x d: 256 MB
+#define PARALLEL_MIN_FLOATS 268435456.0 // n x d: 1 GB
 
 emeans_seed_method emeans_choose_seeding(int64_t n, int64_t d, int64_t k) {
 	int large = d >= PARALLEL_MIN_D && k >= PARALLEL_MIN_K && (double)n * (double)d >= PARALLEL_MIN_FLOATS;
