@@ -100,6 +100,11 @@ Use `rtk` as a command prefix in this environment (see the user's global instruc
   `duckdb.js` pins DuckDB-WASM `1.33.1-dev114.0`, the build of DuckDB v2.0.0 (extensions only load in the
   release they were built for). `.github/workflows/pages.yml` deploys it with the `wasm_eh` build.
 
+## Documentation for users
+
+Which text to update and when (docs site, changelog, the page on hugr-lab.com/extensions) is in the skill
+`extension-docs`. Use it before a pull request that changes what users see and before a release.
+
 ## Gotchas
 
 - Include `duckdb.h`, never `duckdb_extension.h`: the latter turns every `duckdb_*` call into a lookup
