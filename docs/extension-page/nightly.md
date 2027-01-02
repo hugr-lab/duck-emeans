@@ -1,6 +1,7 @@
 ### Clusters in a moving window
 
 `emeans_agg` now works over a moving frame on any number of threads. In version 0.1.1 such a query can crash DuckDB.
+If the query fails, its memory is now free again at once, not only when the database is closed.
 
 ```sql
 -- 3 centres of the 500 positions around each one
