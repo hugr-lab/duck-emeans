@@ -66,6 +66,7 @@ typedef struct {
 	emeans_mem *mem;
 	agg_state **states;
 	idx_t n;
+	emeans_blocks *owner; // of the blocks the states get (emeans_block_own)
 } pin_list;
 
 static int pin_state(agg_state *s, pin_list *pins, char *err) {
@@ -116,6 +117,7 @@ static int grow(agg_state *s, int64_t need, pin_list *pins, char *err) {
 	if (!grown) {
 		return 1;
 	}
+	emeans_block_own(pins->owner, grown);
 	double *rows = emeans_block_data(grown);
 	if (s->own) {
 		memcpy(rows, s->rows, (size_t)(s->own * s->dim) * sizeof(double));
@@ -309,7 +311,7 @@ static void update_ctx_free(update_ctx *ctx) {
 
 int emeans_agg_update(duckdb_data_chunk input, void **states, const emeans_agg_context *c, char *err) {
 	idx_t count = duckdb_data_chunk_get_size(input);
-	pin_list pins = {c->mem, malloc((count ? count : 1) * sizeof(agg_state *)), 0};
+	pin_list pins = {c->mem, malloc((count ? count : 1) * sizeof(agg_state *)), 0, c->owner};
 	if (!pins.states) {
 		return emeans_error(err, "out of memory");
 	}
@@ -399,7 +401,7 @@ static int combine_one(agg_state *src, agg_state *dst, int destructive, pin_list
 int emeans_agg_combine(void **sources, void **targets, idx_t count, int destructive, const emeans_agg_context *c,
                        char *err) {
 	agg_state *pinned[1]; // the target, when copying
-	pin_list pins = {c->mem, pinned, 0};
+	pin_list pins = {c->mem, pinned, 0, c->owner};
 	int rc = 0;
 	for (idx_t i = 0; rc == 0 && i < count; i++) {
 		rc = combine_one((agg_state *)sources[i], (agg_state *)targets[i], destructive, &pins, err);
@@ -594,7 +596,7 @@ static int fit_state(agg_state *s, const emeans_agg_context *c, duckdb_vector re
 int emeans_agg_finalize(void **states, idx_t count, duckdb_vector result, idx_t offset,
                         const emeans_agg_context *c, char *err) {
 	agg_state *pinned[1];
-	pin_list pins = {c->mem, pinned, 0};
+	pin_list pins = {c->mem, pinned, 0, c->owner};
 	int rc = 0;
 	for (idx_t i = 0; rc == 0 && i < count; i++) {
 		agg_state *s = (agg_state *)states[i];
@@ -634,7 +636,7 @@ int emeans_points_add(void *state, duckdb_data_chunk input, idx_t first, idx_t e
 	agg_state *s = state;
 	agg_state *pinned[1];
 	update_ctx ctx;
-	int rc = update_ctx_init(&ctx, input, (pin_list) {mem, pinned, 0}, err);
+	int rc = update_ctx_init(&ctx, input, (pin_list) {mem, pinned, 0, NULL}, err);
 	for (idx_t row = first; rc == 0 && row < end; row++) {
 		int64_t before = s->n;
 		rc = update_row(row, &ctx, s, err);
@@ -818,7 +820,7 @@ int64_t emeans_points_count(const void *state) {
 int emeans_points_label(void *state, const emeans_agg_context *c, int32_t *labels, char *err) {
 	agg_state *s = state;
 	agg_state *pinned[1];
-	pin_list pins = {c->mem, pinned, 0};
+	pin_list pins = {c->mem, pinned, 0, c->owner};
 	if (pin_state(s, &pins, err)) {
 		return 1;
 	}

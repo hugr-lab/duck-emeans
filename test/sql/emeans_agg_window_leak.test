@@ -47,3 +47,76 @@ SELECT count(*) FILTER (WHERE n IS DISTINCT FROM least(id, 1500) + 1 + least(819
 FROM (SELECT id, (emeans_agg(v, 1) OVER (ORDER BY id ROWS BETWEEN 1500 PRECEDING AND 1 FOLLOWING)).n AS n FROM w)
 ----
 0
+
+# An error partway through a chunk. DuckDB fills the chunk's frames in many updates and combines, and the one that fails
+# gets only its own states, so the points in the others stayed (29,888,512 bytes per failure here). Partition 0's last
+# point has one dimension, the others two. Its segment tree node also has rows of the next partition, so DuckDB does not
+# build it, and the point is first read while the frames are filled.
+statement ok
+CREATE TABLE p AS SELECT i // 1000 AS p, i AS id,
+       CASE WHEN i = 999 THEN [1::FLOAT] ELSE [(i % 7)::FLOAT, (i % 11)::FLOAT] END AS v FROM range(64000) r(i);
+
+statement error
+SELECT sum(n) FROM (SELECT (emeans_agg(v, 1, 1) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 300 PRECEDING AND 300 FOLLOWING)).n AS n FROM p)
+----
+points have 1 dimensions, earlier ones 2
+
+query I
+SELECT memory_usage_bytes FROM duckdb_memory() WHERE tag = 'EXTENSION'
+----
+0
+
+# The same from a prepared statement, whose plan outlives the query, run twice.
+statement ok
+PREPARE frames AS SELECT sum(n) FROM (SELECT (emeans_agg(v, 1, 1) OVER (PARTITION BY p ORDER BY id ROWS BETWEEN 300 PRECEDING AND 300 FOLLOWING)).n AS n FROM p WHERE id <> $1)
+
+loop i 0 2
+
+statement error
+EXECUTE frames(-1)
+----
+points have 1 dimensions, earlier ones 2
+
+query I
+SELECT memory_usage_bytes FROM duckdb_memory() WHERE tag = 'EXTENSION'
+----
+0
+
+endloop
+
+# Without that point the prepared statement succeeds. A partition of m rows has the frames' sizes sum to
+# 601 m - 2 (300 + 299 + ... + 1) = 601 m - 90300: 63 partitions of 1000 rows and one of 999.
+# 601 * 63999 - 64 * 90300 = 38463399 - 5779200 = 32684199
+query I
+EXECUTE frames(999)
+----
+32684199
+
+query I
+SELECT memory_usage_bytes FROM duckdb_memory() WHERE tag = 'EXTENSION'
+----
+0
+
+# Out of memory: frames of 2,001 points x 32 dimensions x 8 bytes are 0.5 MB each, so a chunk's 2,048 frames need about
+# 1 GB. 28 to 94 MB stayed.
+statement ok
+CREATE TABLE d AS SELECT i AS id, list_transform(range(32), lambda x: ((i * 7 + x) % 13)::FLOAT) AS v FROM range(8192) r(i);
+
+statement ok
+SET temp_directory = '';
+
+statement ok
+SET memory_limit = '150MB';
+
+statement error
+SELECT count(n) FROM (SELECT (emeans_agg(v, 1, 1) OVER (ORDER BY id ROWS BETWEEN 1000 PRECEDING AND 1000 FOLLOWING)).n AS n FROM d)
+----
+could not allocate block
+
+query I
+SELECT memory_usage_bytes FROM duckdb_memory() WHERE tag = 'EXTENSION'
+----
+0
+
+statement ok
+RESET memory_limit;

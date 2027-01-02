@@ -28,6 +28,21 @@ LOAD 'build/release/extension/emeans/emeans.duckdb_extension';
 
 :::
 
+### Early builds
+
+The community repository has the latest accepted release. Builds of the main branch, with changes that are not released
+yet, are available only from our own repository, for DuckDB 2.0.1 on Linux, macOS and Windows:
+
+```sql
+SET allow_extension_repositories = 'allowed';
+CREATE EXTENSION REPOSITORY hugr_nightly WITH PREFIX 'https://extensions-nightly.hugr-lab.com/nightly';
+INSTALL emeans FROM hugr_nightly;
+LOAD emeans FROM hugr_nightly;
+```
+
+DuckDB remembers the repository, so later sessions need only `LOAD emeans FROM hugr_nightly`. Keep the
+`FROM hugr_nightly`: a plain `LOAD emeans` loads the community build, or fails if that one is not installed.
+
 ### Cluster a list of vectors
 
 `emeans(vectors, k [, nepochs [, seed]])` takes the whole set as one list and returns a struct:

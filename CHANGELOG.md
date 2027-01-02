@@ -16,6 +16,9 @@
   Below k = 128 the full pass is faster and is kept. On the blocks the draw walks the rows in kd order, so for d <= 3
   and k >= 128 a given seed now picks other start centroids than 0.1.1 did (with the same distribution); results
   stay the same for the same seed on any thread count.
+- Fixed memory that stayed allocated until the database closed when `emeans_agg` failed over a moving window frame
+  (0.1.1 has it too): DuckDB does not destroy the frame states after an error, so the points' memory now belongs
+  to the query and goes back when it ends.
 - `emeans_agg(points, k [, nepochs [, seed]])`, an aggregate (and window function) over POINT geometries or
   vectors, and `emeans_assign_point(point, centroids)`: k-means on maps in the manner of PostGIS's
   `ST_ClusterKMeans`. Geographic CRSs are clustered on the sphere (antimeridian and poles included) with

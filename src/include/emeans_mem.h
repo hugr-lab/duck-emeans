@@ -17,6 +17,7 @@
 
 typedef struct emeans_mem emeans_mem; // a database's buffer manager
 typedef struct emeans_block emeans_block;
+typedef struct emeans_blocks emeans_blocks; // the blocks a connection's running query owns
 
 // A pinned block of `bytes` bytes (contents undefined), or NULL with a message in err (EMEANS_ERR_LEN).
 emeans_block *emeans_block_alloc(emeans_mem *mem, size_t bytes, char *err);
@@ -25,6 +26,12 @@ void *emeans_block_data(emeans_block *b); // NULL while unpinned
 int emeans_block_pin(emeans_block *b, char *err);
 void emeans_block_unpin(emeans_block *b);
 void emeans_block_free(emeans_block *b); // NULL is ignored
+
+// Makes the query the block's owner: when the query ends, with a result or an error, the block's memory goes back
+// to the buffer manager even if nobody frees the block. A block freed before that leaves its owner; one freed after
+// it is still valid to free. For blocks in aggregate states, which DuckDB does not always destroy after an error.
+// NULL for owner changes nothing.
+void emeans_block_own(emeans_blocks *owner, emeans_block *b);
 
 // Calls fn on the block's data under a pin of the call's own, whether or not the block is pinned. Returns fn's
 // result, or 1 with a message in err when the block cannot be read back.

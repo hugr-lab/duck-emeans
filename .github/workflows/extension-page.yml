@@ -1,0 +1,13 @@
+# Checks docs/extension-page, the text of emeans on hugr-lab.com/extensions, against the rules of that site.
+name: Extension page
+on:
+  push:
+    branches: [main]
+    paths: [docs/extension-page/**]
+  pull_request:
+    paths: [docs/extension-page/**]
+permissions:
+  contents: read
+jobs:
+  check:
+    uses: hugr-lab/extensions/.github/workflows/check-page.yml@main
