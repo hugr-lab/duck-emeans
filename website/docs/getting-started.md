@@ -28,10 +28,24 @@ LOAD 'build/release/extension/emeans/emeans.duckdb_extension';
 
 :::
 
+### Our own repository
+
+Releases are also in our own repository, for DuckDB 2.0.1 on Linux, macOS and Windows. A new release can be there before
+the community repository has accepted it:
+
+```sql
+SET allow_extension_repositories = 'allowed';
+CREATE EXTENSION REPOSITORY hugr WITH PREFIX 'https://extensions.hugr-lab.com/stable';
+INSTALL emeans FROM hugr;
+LOAD emeans FROM hugr;
+```
+
+DuckDB remembers the repository, so later sessions need only `LOAD emeans FROM hugr`.
+
 ### Early builds
 
-The community repository has the latest accepted release. Builds of the main branch, with changes that are not released
-yet, are available only from our own repository, for DuckDB 2.0.1 on Linux, macOS and Windows:
+Builds of the main branch, with changes that are not released yet, are only in our nightly repository, for the same
+DuckDB version and systems:
 
 ```sql
 SET allow_extension_repositories = 'allowed';

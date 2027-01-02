@@ -68,8 +68,9 @@ SELECT c.doc_id, c.chunk_id, (emeans_assign(c.embedding, t.r.centroids)).label A
 FROM chunks c JOIN topics t USING (doc_id);
 ```
 
-The community repository has the latest accepted release. For builds of the main branch, see
-[Early builds](https://hugr-lab.github.io/duck-emeans/getting-started/#early-builds).
+The community repository has the latest accepted release. Releases are also in
+[our own repository](https://hugr-lab.github.io/duck-emeans/getting-started/#our-own-repository), and builds of the
+main branch are in [Early builds](https://hugr-lab.github.io/duck-emeans/getting-started/#early-builds).
 
 ## Spatial clustering
 
