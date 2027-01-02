@@ -3,11 +3,13 @@
 # duckdb submodule and what development targets, and for v2.0.0. A C++ extension loads only into the DuckDB
 # release it was built for, so each release gets its own binaries (artifacts emeans-<version>-extension-<arch>).
 # The v2.0.0 job also feeds the demos (pages.yml), whose DuckDB-WASM is the v2.0.0 build.
+# A release tag gets a build of its own, stamped with the tag as its version: hugr-lab/extensions publishes it.
 #
 name: Main Extension Distribution Pipeline
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 

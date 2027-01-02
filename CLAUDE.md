@@ -68,6 +68,8 @@ Use `rtk` as a command prefix in this environment (see the user's global instruc
   `emeans()`/`emeans_spherical()` (bind: x as `LIST(ANY)`, `FLOAT[d][]` centroids for arrays) and
   `emeans_agg.cpp` the aggregate, both over the C code in `src/functions`; `emeans_mem.cpp` backs
   `emeans_mem.h` with the buffer manager (every row-sized buffer in `src/functions` comes from there);
+  the blocks of `emeans_agg`'s states belong to the query (`emeans_block_own`), as DuckDB does not destroy a
+  window's frame states after an error;
   `emeans_window.cpp` is `emeans_cluster_id`, a DuckDB `WindowFunction` that fits each partition with
   `emeans_agg`'s C code through `emeans_agg.h`. It must stay a `WindowFunction`: a window-only
   aggregate is rewritten into a GROUP BY by the window self-join optimizer and fails.
@@ -99,6 +101,11 @@ Use `rtk` as a command prefix in this environment (see the user's global instruc
 - `web/`: the browser demo. `demo-core.js` is pure and tested (`npm test`); `demo.js` is the page;
   `duckdb.js` pins DuckDB-WASM `1.33.1-dev114.0`, the build of DuckDB v2.0.0 (extensions only load in the
   release they were built for). `.github/workflows/pages.yml` deploys it with the `wasm_eh` build.
+
+## Documentation for users
+
+Which text to update and when (docs site, changelog, the page on hugr-lab.com/extensions) is in the skill
+`extension-docs`. Use it before a pull request that changes what users see and before a release.
 
 ## Gotchas
 

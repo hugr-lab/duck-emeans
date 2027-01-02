@@ -4,6 +4,9 @@
 
 - Fixed a crash in `emeans_agg` over a moving window frame on several threads (0.1.1 has it too): combining
   states pinned the source state in place, though DuckDB's window segment tree shares it between threads.
+- Fixed memory that stayed allocated until the database closed when `emeans_agg` failed over a moving window frame
+  (0.1.1 has it too): DuckDB does not destroy the frame states after an error, so the points' memory now belongs
+  to the query and goes back when it ends.
 - `emeans_agg(points, k [, nepochs [, seed]])`, an aggregate (and window function) over POINT geometries or
   vectors, and `emeans_assign_point(point, centroids)`: k-means on maps in the manner of PostGIS's
   `ST_ClusterKMeans`. Geographic CRSs are clustered on the sphere (antimeridian and poles included) with
