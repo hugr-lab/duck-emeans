@@ -602,6 +602,18 @@ static void free_fit(fit_buffers *b) {
 	free(b->obj);
 }
 
+// emeans_agg_seeding for the state's points.
+static emeans_seed_method seed_method(const agg_state *s, const emeans_agg_context *c) {
+	switch (c->seeding) {
+	case EMEANS_AGG_SEEDING_PLUS_PLUS:
+		return EMEANS_SEED_PLUS_PLUS;
+	case EMEANS_AGG_SEEDING_PARALLEL:
+		return EMEANS_SEED_PARALLEL;
+	default:
+		return emeans_choose_seeding(s->n, s->dim, s->k, c->seeding_threshold);
+	}
+}
+
 static void fit_params(const agg_state *s, const emeans_agg_context *c, emeans_params *p) {
 	emeans_default_params(p);
 	p->nepochs = s->nepochs;
@@ -611,7 +623,7 @@ static void fit_params(const agg_state *s, const emeans_agg_context *c, emeans_p
 	p->threads = c->threads;
 	// Unlike emeans() and the reference, k-means++ seeding, or k-means|| for many vectors: on 2-D maps, where the
 	// reference turns revival off, a random start left clusters up to 25% worse than PostGIS (docs/POSTGIS.md).
-	p->seeding = emeans_choose_seeding(s->n, s->dim, s->k);
+	p->seeding = seed_method(s, c);
 	p->allocator = emeans_mem_allocator(c->mem);
 	emeans_query_attach(p, c->query);
 	if (c->own_threads) {
@@ -695,6 +707,9 @@ static int fit_external(agg_state *s, const layout *l, const emeans_params *p, e
 // same. s is pinned; on success b holds the centroids in b->c and out describes the run.
 static int fit_model(agg_state *s, const emeans_agg_context *c, const layout *l, fit_buffers *b,
                      emeans_output *out, char *err) {
+	if (c->seeding == EMEANS_AGG_SEEDING_BAD) {
+		return emeans_error(err, "emeans_agg_seeding must be 'auto', 'kmeans++' or 'kmeans||'");
+	}
 	emeans_params p;
 	fit_params(s, c, &p);
 	emeans_recipe recipe;

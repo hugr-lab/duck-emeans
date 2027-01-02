@@ -30,9 +30,12 @@ int emeans_seed_parallel(const emeans_seed_input *in, float *c, char *err);
 // The bytes emeans_seed_parallel takes besides min_dist and nearest.
 double emeans_seed_bytes(int64_t n, int64_t d, int64_t k, int threads);
 
-// The method for n x d rows: EMEANS_SEED_PARALLEL for many vectors, where it is faster or spares reads from disk, else
-// EMEANS_SEED_PLUS_PLUS. Only the sizes count: the result of a fit must not depend on the memory or threads there are.
-emeans_seed_method emeans_choose_seeding(int64_t n, int64_t d, int64_t k);
+#define EMEANS_SEED_PARALLEL_MIN_BYTES 1073741824.0 // the default min_bytes of emeans_choose_seeding: 1 GB
+
+// The method for n x d rows: EMEANS_SEED_PARALLEL for many vectors, where it spares reads from disk, else
+// EMEANS_SEED_PLUS_PLUS. min_bytes is the least size of the rows as float32, n x d x 4, for the former; it also takes
+// d >= 128 and k >= 64. Only the sizes count: the result of a fit must not depend on the memory or threads there are.
+emeans_seed_method emeans_choose_seeding(int64_t n, int64_t d, int64_t k, double min_bytes);
 
 // fn on `parts` parts: on the caller's scheduler when p gives one, else on threads of our own; one part runs here.
 void emeans_run_parts(const emeans_params *p, emeans_task_fn fn, void *arg, int parts);

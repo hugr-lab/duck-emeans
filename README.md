@@ -111,7 +111,8 @@ the antimeridian or around a pole are right, centroids come back as `[longitude,
 `emeans_assign_point` measures metres along the great circle. Any other CRS is planar: centroids and
 distances are in its units, and projected coordinates keep their precision. Both also take vectors
 (`FLOAT[]`, `DOUBLE[]`, integer lists, fixed-size arrays), labelled as `emeans_assign` labels them. Both
-read `emeans_max_work` and `emeans_threads` as `emeans()` does.
+read `emeans_max_work` and `emeans_threads` as `emeans()` does. `emeans_agg_seeding` (`'auto'`, `'kmeans++'`, `'kmeans||'`) and
+`emeans_agg_seeding_threshold` (bytes, for `'auto'`) say how they choose the initial centroids.
 
 ## Data larger than memory
 

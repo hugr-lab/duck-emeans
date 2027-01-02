@@ -936,12 +936,13 @@ static void test_seed_parallel(void) {
 	CHECK(fit(x, 10, 2, 2, &p, &r) == EMEANS_OK, "%s", r.err);
 }
 
-// The method depends on the sizes alone: k-means|| from 2^28 values (2097152 x 128), d = 128 and k = 64 on.
+// The method depends on the sizes alone: k-means|| from the given bytes (by default 2^30, 2097152 x 128 x 4), d = 128
+// and k = 64 on.
 static void test_choose_seeding(void) {
-	CHECK(emeans_choose_seeding(2097152, 128, 64) == EMEANS_SEED_PARALLEL, "all three reached");
-	CHECK(emeans_choose_seeding(2097151, 128, 64) == EMEANS_SEED_PLUS_PLUS, "one row less");
-	CHECK(emeans_choose_seeding(1000000000, 127, 64) == EMEANS_SEED_PLUS_PLUS, "fewer dimensions");
-	CHECK(emeans_choose_seeding(1000000000, 128, 63) == EMEANS_SEED_PLUS_PLUS, "fewer clusters");
+	CHECK(emeans_choose_seeding(2097152, 128, 64, EMEANS_SEED_PARALLEL_MIN_BYTES) == EMEANS_SEED_PARALLEL, "all three reached");
+	CHECK(emeans_choose_seeding(2097151, 128, 64, EMEANS_SEED_PARALLEL_MIN_BYTES) == EMEANS_SEED_PLUS_PLUS, "one row less");
+	CHECK(emeans_choose_seeding(1000000000, 127, 64, 0) == EMEANS_SEED_PLUS_PLUS, "fewer dimensions");
+	CHECK(emeans_choose_seeding(1000000000, 128, 63, 0) == EMEANS_SEED_PLUS_PLUS, "fewer clusters");
 }
 
 // The same seeds on 1 and 4 threads: a round of 8000 rows x about 20 candidates x d 100 is

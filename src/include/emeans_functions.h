@@ -4,6 +4,7 @@
 
 #include "duckdb.h"
 #include "emeans.h"
+#include "emeans_agg.h"
 #include "emeans_mem.h"
 
 #include <stdbool.h>
@@ -33,6 +34,8 @@ typedef struct {
 	double max_work;
 	int threads;
 	int gpu;     // emeans_gpu: EMEANS_GPU_OFF, _ON, _AUTO, or _BAD for a value that is none of them
+	int seeding; // emeans_agg_seeding: EMEANS_AGG_SEEDING_*
+	double seeding_threshold; // emeans_agg_seeding_threshold, bytes
 	void *query; // emeans_query.h, for interrupts
 } emeans_settings;
 enum { EMEANS_GPU_OFF = 0, EMEANS_GPU_ON = 1, EMEANS_GPU_AUTO = 2, EMEANS_GPU_BAD = 3 };

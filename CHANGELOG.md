@@ -27,7 +27,8 @@
 - `emeans_agg` and `emeans_cluster_id` choose the initial centroids of large sets of vectors (at least 128 dimensions,
   64 clusters and 2^28 values, 1 GB as float32) by k-means||, in about six passes over the rows instead of up to one
   per cluster. **Their results for such sets change**, for the same seed too; points and smaller sets keep theirs.
-  `emeans_max_work` counts five passes for it, one for k-means++.
+  `emeans_max_work` counts five passes for it, one for k-means++. The settings `emeans_agg_seeding` (`'auto'`, `'kmeans++'`,
+  `'kmeans||'`) and `emeans_agg_seeding_threshold` (bytes, 1 GB) change the choice.
 - `emeans_agg` works from disk when a fit does not get the memory it needs, as DuckDB's sorts and joins do (`memory_limit`,
   `operator_memory_limit`, `temp_directory`), with the same result: a million 128-d vectors, 512 MB, under a 200 MB
   limit. Before, it failed with an out-of-memory error.
