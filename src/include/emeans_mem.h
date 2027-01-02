@@ -12,6 +12,7 @@
 // leaves the block as it is, so several threads may read one block with it at once.
 
 #include "emeans.h"
+#include "external.h"
 
 #include <stddef.h>
 
@@ -40,3 +41,27 @@ int emeans_block_read(const emeans_block *b, emeans_read_fn fn, void *arg, char 
 
 // An allocator for emeans_fit's workspace (emeans_params.allocator) that takes it from mem.
 emeans_allocator emeans_mem_allocator(emeans_mem *mem);
+
+// The size of block that goes to temp_directory in DuckDB's shared files; a block of another size gets a file of its
+// own there.
+size_t emeans_mem_block_bytes(emeans_mem *mem);
+
+// Blocks of mem for emeans_fit_external.
+emeans_store emeans_mem_store(emeans_mem *mem);
+
+// Memory asked of DuckDB's TemporaryMemoryManager, as its sorts, hash aggregates and hash joins ask: it shares out
+// memory_limit among them and keeps to operator_memory_limit. Without a temp_directory it grants everything, as
+// nothing could go to disk.
+typedef struct emeans_reservation emeans_reservation;
+
+typedef struct {
+	emeans_reservation *held; // to give back with emeans_reservation_free; NULL when nothing is held
+	int fits;                 // whether the bytes asked for may be used; never with debug_force_external
+	double granted;           // the bytes to keep to otherwise
+} emeans_grant;
+
+// Asks for `bytes` on behalf of a query (emeans_query.h), which cannot do with less than `least`: without that, DuckDB
+// would assume a minimum of up to 128 MB per thread, and it puts the minimum above operator_memory_limit. A small
+// request is granted without asking, so that many small groups do not wait for the manager's lock.
+emeans_grant emeans_reserve(void *query, double bytes, double least);
+void emeans_reservation_free(emeans_reservation *held); // NULL is ignored

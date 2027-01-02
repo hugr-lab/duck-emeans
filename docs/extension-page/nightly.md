@@ -13,6 +13,18 @@ SELECT truck, id,
 FROM positions;
 ```
 
+### Groups larger than memory
+
+If a group does not fit in memory, `emeans_agg` now works from disk, as the sorts and joins of DuckDB do. Version 0.1.1
+stops with an error. The result is the same with any limit.
+
+```sql
+SET memory_limit = '200MB';
+-- 1 million vectors of 128 dimensions: 512 MB
+SELECT emeans_agg(embedding, 16, 2).centroids
+FROM chunks;
+```
+
 ### Large sets in less time
 
 `emeans_agg` and `emeans_cluster_id` now choose their starting centres on several threads.

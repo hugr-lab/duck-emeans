@@ -38,3 +38,5 @@ double emeans_great_circle_m_d(const double a[3], const double b[3]);
 // Sorts n rows of d floats in place, lexicographically (a stable merge sort through tmp, n x d floats).
 // The aggregate sorts its points so that the result does not depend on the order rows arrive in.
 void emeans_sort_rows(float *rows, float *tmp, int64_t n, int64_t d);
+// That order: whether row a may stand before row b.
+int emeans_row_less_equal(const float *a, const float *b, int64_t d);

@@ -30,8 +30,8 @@
 
 #define N_FIELDS 7
 
-// Points that Combine took over from another state: a block of n x dim values (value_size), unpinned between
-// callbacks.
+// Points of a full block, or that Combine took over from another state: a block of n x dim values (value_size),
+// unpinned between callbacks.
 typedef struct {
 	emeans_block *block;
 	int64_t n;
@@ -39,10 +39,14 @@ typedef struct {
 
 // A group's points live in emeans_mem.h blocks, dim values each as given: (x, y) or (longitude, latitude) as
 // doubles, or the vector as the float32 values the list reader gives (value_size). Update appends to the
-// state's own block (own of cap rows); Combine moves the source's blocks onto the target's parts without copying
-// a point, and finalize reads them all into the float32 matrix it fits. A callback pins the states it touches
-// and unpins them before it returns, so between callbacks the buffer manager may write the points to
-// temp_directory (pin_list).
+// state's own block (own of cap rows), which doubles up to DuckDB's block size and then joins the parts, unpinned
+// (seal), so a group of any size needs no large allocation and holds one block in memory. Combine moves the source's
+// blocks onto the target's parts without copying a point. A callback pins the states it touches and unpins them before
+// it returns, so between callbacks the buffer manager may write every block to temp_directory (pin_list).
+//
+// Finalize asks DuckDB's memory manager for what a fit in memory takes (emeans_reserve). If it gets it, it reads the
+// points into one float32 matrix and sorts and fits that; if not, emeans_fit_external does the same with the rows in
+// blocks that can be spilled. Both give the same result to the bit, so it does not depend on the memory there is.
 typedef struct {
 	emeans_block *block;
 	void *rows; // the block's data while pinned, NULL otherwise
@@ -56,6 +60,8 @@ typedef struct {
 	int geographic;
 	int geometry; // the points were POINT geometries
 	int has_args;
+	int listed;     // on the pin_list of the running callback
+	int contiguous; // never sealed: emeans_cluster_id labels its points in one block
 } agg_state;
 
 // Bytes per stored value: geometries keep their coordinates in double, vectors their float32 values.
@@ -67,13 +73,20 @@ static size_t value_size(const agg_state *s) {
 // Pinning
 //===--------------------------------------------------------------------===//
 
-// The states one callback has pinned; a state is pinned exactly when it is on the list.
+// The states one callback has touched, each once; unpin_all unpins the block that each has by then.
 typedef struct {
 	emeans_mem *mem;
 	agg_state **states;
 	idx_t n;
 	emeans_blocks *owner; // of the blocks the states get (emeans_block_own)
 } pin_list;
+
+static void list_state(agg_state *s, pin_list *pins) {
+	if (!s->listed) {
+		pins->states[pins->n++] = s;
+		s->listed = 1;
+	}
+}
 
 static int pin_state(agg_state *s, pin_list *pins, char *err) {
 	if (!s->block || s->rows) {
@@ -83,14 +96,18 @@ static int pin_state(agg_state *s, pin_list *pins, char *err) {
 		return 1;
 	}
 	s->rows = emeans_block_data(s->block);
-	pins->states[pins->n++] = s;
+	list_state(s, pins);
 	return 0;
 }
 
 static void unpin_all(pin_list *pins) {
 	for (idx_t i = 0; i < pins->n; i++) {
-		emeans_block_unpin(pins->states[i]->block);
-		pins->states[i]->rows = NULL;
+		agg_state *s = pins->states[i];
+		if (s->block) { // none when it has just been sealed
+			emeans_block_unpin(s->block);
+		}
+		s->rows = NULL;
+		s->listed = 0;
 	}
 	pins->n = 0;
 }
@@ -115,11 +132,45 @@ static int set_args(agg_state *s, int64_t k, double nepochs, uint32_t seed, int 
 	return 0;
 }
 
-// A block for at least `need` points, doubling, with the points so far copied over. s is pinned (or has
+// Room for `need` parts on s.
+static int reserve_parts(agg_state *s, int64_t need, char *err) {
+	if (need <= s->parts_cap) {
+		return 0;
+	}
+	int64_t cap = need > 2 * s->parts_cap ? need : 2 * s->parts_cap;
+	agg_part *grown = emeans_array_realloc(s->parts, cap, 1, sizeof(agg_part));
+	if (!grown) {
+		return emeans_error(err, "out of memory");
+	}
+	s->parts = grown;
+	s->parts_cap = cap;
+	return 0;
+}
+
+// The points that fill a block: as many as fit in DuckDB's block size, at least one.
+static int64_t full_block(const agg_state *s, const pin_list *pins) {
+	if (s->contiguous) {
+		return INT64_MAX;
+	}
+	int64_t fit = (int64_t)(emeans_mem_block_bytes(pins->mem) / ((size_t)s->dim * value_size(s)));
+	return fit > 0 ? fit : 1;
+}
+
+// A pinned block for cap points; a full one has exactly DuckDB's block size (emeans_mem_block_bytes).
+static emeans_block *points_block(const agg_state *s, int64_t cap, int64_t full, emeans_mem *mem, char *err) {
+	size_t block = emeans_mem_block_bytes(mem), size = value_size(s);
+	if (cap == full && (size_t)s->dim * size <= block) {
+		return emeans_block_alloc(mem, block, err);
+	}
+	return emeans_array_block(mem, cap, s->dim, size, err);
+}
+
+// A block for at least `need` points, doubling up to `full`, with the points so far copied over. s is pinned (or has
 // no block yet), and the new block is pinned and on the list.
-static int grow(agg_state *s, int64_t need, pin_list *pins, char *err) {
+static int grow(agg_state *s, int64_t need, int64_t full, pin_list *pins, char *err) {
 	int64_t cap = need > 2 * s->cap ? need : 2 * s->cap;
-	emeans_block *grown = emeans_array_block(pins->mem, cap, s->dim, value_size(s), err);
+	cap = cap < full ? cap : full;
+	emeans_block *grown = points_block(s, cap, full, pins->mem, err);
 	if (!grown) {
 		return 1;
 	}
@@ -128,13 +179,24 @@ static int grow(agg_state *s, int64_t need, pin_list *pins, char *err) {
 	if (s->own) {
 		memcpy(rows, s->rows, (size_t)(s->own * s->dim) * value_size(s));
 	}
-	if (!s->block) {
-		pins->states[pins->n++] = s;
-	}
+	list_state(s, pins);
 	emeans_block_free(s->block);
 	s->block = grown;
 	s->rows = rows;
 	s->cap = cap;
+	return 0;
+}
+
+// The own block, full and pinned, becomes a part, and the state has no own block until the next point.
+static int seal(agg_state *s, char *err) {
+	if (reserve_parts(s, s->n_parts + 1, err)) {
+		return 1;
+	}
+	emeans_block_unpin(s->block);
+	s->parts[s->n_parts++] = (agg_part) {s->block, s->own};
+	s->block = NULL;
+	s->rows = NULL;
+	s->own = s->cap = 0;
 	return 0;
 }
 
@@ -148,16 +210,32 @@ static int set_dim(agg_state *s, int64_t dim, char *err) {
 	return 0;
 }
 
-// count rows of dim values (value_size) onto s's own block, growing it.
+// Room for more points on s's own block, pinned: how many of `count`, or 0 with an error.
+static int64_t make_room(agg_state *s, int64_t count, int64_t full, pin_list *pins, char *err) {
+	if (pin_state(s, pins, err) || (s->own == full && seal(s, err))) {
+		return 0;
+	}
+	int64_t take = count < full - s->own ? count : full - s->own;
+	return s->own + take > s->cap && grow(s, s->own + take, full, pins, err) ? 0 : take;
+}
+
+// count rows of dim values (value_size) onto s's own block, growing it and sealing it when it is full.
 static int append_rows(agg_state *s, const void *rows, int64_t count, int64_t dim, pin_list *pins, char *err) {
-	int64_t need = s->own + count;
-	if (set_dim(s, dim, err) || pin_state(s, pins, err) || (need > s->cap && grow(s, need, pins, err))) {
+	if (set_dim(s, dim, err)) {
 		return 1;
 	}
-	size_t size = value_size(s);
-	memcpy((char *)s->rows + (size_t)(s->own * dim) * size, rows, (size_t)(count * dim) * size);
-	s->own = need;
-	s->n += count;
+	size_t row = (size_t)dim * value_size(s);
+	const int64_t full = full_block(s, pins);
+	for (int64_t done = 0; done < count;) {
+		int64_t take = make_room(s, count - done, full, pins, err);
+		if (take == 0) {
+			return 1;
+		}
+		memcpy((char *)s->rows + (size_t)s->own * row, (const char *)rows + (size_t)done * row, (size_t)take * row);
+		s->own += take;
+		s->n += take;
+		done += take;
+	}
 	return 0;
 }
 
@@ -316,21 +394,6 @@ int emeans_agg_update(duckdb_data_chunk input, void **states, const emeans_agg_c
 	update_ctx_free(&ctx);
 	free(pins.states);
 	return rc;
-}
-
-// Room for `need` parts on s.
-static int reserve_parts(agg_state *s, int64_t need, char *err) {
-	if (need <= s->parts_cap) {
-		return 0;
-	}
-	int64_t cap = need > 2 * s->parts_cap ? need : 2 * s->parts_cap;
-	agg_part *grown = emeans_array_realloc(s->parts, cap, 1, sizeof(agg_part));
-	if (!grown) {
-		return emeans_error(err, "out of memory");
-	}
-	s->parts = grown;
-	s->parts_cap = cap;
-	return 0;
 }
 
 // The source's own block, then its parts, in that order: the order its points would have been copied in.
@@ -521,29 +584,19 @@ static int write_result(duckdb_vector result, idx_t row, const agg_state *s, con
 	return rc;
 }
 
-// The float32 matrix, its sort buffer and the labels are blocks, pinned throughout; the small ones malloc.
+// What a fit gives back, k x dim centroids and the objective of each pass.
 typedef struct {
-	emeans_block *x, *tmp, *labels;
 	float *c;
 	double *obj;
 } fit_buffers;
 
-static int alloc_fit(fit_buffers *b, const agg_state *s, int64_t dim, int64_t passes, emeans_mem *mem, char *err) {
-	b->x = emeans_array_block(mem, s->n, dim, sizeof(float), err);
-	b->tmp = b->x ? emeans_array_block(mem, s->n, dim, sizeof(float), err) : NULL;
-	b->labels = b->tmp ? emeans_array_block(mem, s->n, 1, sizeof(int32_t), err) : NULL;
-	if (!b->labels) {
-		return 1;
-	}
+static int alloc_fit(fit_buffers *b, const agg_state *s, int64_t dim, int64_t passes, char *err) {
 	b->c = emeans_array_malloc(s->k, dim, sizeof(float));
 	b->obj = emeans_array_malloc(passes, 1, sizeof(double));
 	return !b->c || !b->obj ? emeans_error(err, "out of memory") : 0;
 }
 
 static void free_fit(fit_buffers *b) {
-	emeans_block_free(b->x);
-	emeans_block_free(b->tmp);
-	emeans_block_free(b->labels);
 	free(b->c);
 	free(b->obj);
 }
@@ -565,32 +618,103 @@ static void fit_params(const agg_state *s, const emeans_agg_context *c, emeans_p
 	}
 }
 
+// The points as one sorted float32 matrix, a pinned block, or NULL with an error. The sort buffer goes back before the
+// fit, which takes its own workspace.
+static emeans_block *sorted_matrix(agg_state *s, const layout *l, emeans_mem *mem, char *err) {
+	emeans_block *x = emeans_array_block(mem, s->n, l->dim, sizeof(float), err);
+	emeans_block *tmp = x ? emeans_array_block(mem, s->n, l->dim, sizeof(float), err) : NULL;
+	int rc = !tmp || to_matrix(s, l, emeans_block_data(x), err);
+	if (rc == 0) {
+		emeans_sort_rows(emeans_block_data(x), emeans_block_data(tmp), s->n, l->dim);
+	}
+	emeans_block_free(tmp);
+	if (rc) {
+		emeans_block_free(x);
+		return NULL;
+	}
+	return x;
+}
+
+static int fit_in_memory(agg_state *s, const layout *l, const emeans_params *p, emeans_mem *mem, emeans_output *out,
+                         char *err) {
+	emeans_block *x = sorted_matrix(s, l, mem, err);
+	int rc = !x || emeans_fit(emeans_block_data(x), s->n, l->dim, s->k, p, out, err) != EMEANS_OK;
+	emeans_block_free(x);
+	return rc;
+}
+
+// The points for emeans_fit_external, in the order of each_block: the own block (pinned by the caller), then the
+// parts, pinned while they are read.
+typedef struct {
+	agg_state *s;
+	const layout *l;
+	int64_t part; // -1: the own block
+	int64_t at;   // rows of it already read
+} points_source;
+
+static int read_part(points_source *src, int64_t count, float *rows, char *err) {
+	agg_state *s = src->s;
+	emeans_block *b = src->part < 0 ? NULL : s->parts[src->part].block;
+	if (b && emeans_block_pin(b, err)) {
+		return 1;
+	}
+	const char *data = b ? emeans_block_data(b) : s->rows;
+	matrix_fill fill = {src->l, rows};
+	rows_to_matrix(s, data + (size_t)(src->at * s->dim) * value_size(s), count, &fill);
+	if (b) {
+		emeans_block_unpin(b);
+	}
+	src->at += count;
+	return 0;
+}
+
+static int next_points(void *ctx, float *rows, int64_t max, int64_t *count, char *err) {
+	points_source *src = ctx;
+	const agg_state *s = src->s;
+	int64_t left = (src->part < 0 ? s->own : s->parts[src->part].n) - src->at;
+	while (left == 0 && src->part + 1 < s->n_parts) {
+		src->part++;
+		src->at = 0;
+		left = s->parts[src->part].n;
+	}
+	*count = left < max ? left : max;
+	return *count > 0 && read_part(src, *count, rows, err);
+}
+
+static int fit_external(agg_state *s, const layout *l, const emeans_params *p, emeans_mem *mem, double budget,
+                        emeans_output *out, char *err) {
+	points_source points = {s, l, -1, 0};
+	emeans_row_source source = {next_points, &points};
+	emeans_store store = emeans_mem_store(mem);
+	return emeans_fit_external(&source, s->n, l->dim, s->k, p, &store, budget, out, err) != EMEANS_OK;
+}
+
 // The fit of a state's points: in canonical form and sorted, so the result does not depend on the order
-// rows arrived in. The sort buffer goes back before the fit, which takes its own workspace. s is pinned;
-// on success b holds the centroids in b->c and out describes the run.
+// rows arrived in. In memory when DuckDB grants what that takes, else with the rows in blocks; the result is the
+// same. s is pinned; on success b holds the centroids in b->c and out describes the run.
 static int fit_model(agg_state *s, const emeans_agg_context *c, const layout *l, fit_buffers *b,
                      emeans_output *out, char *err) {
 	emeans_params p;
 	fit_params(s, c, &p);
 	emeans_recipe recipe;
-	if (emeans_resolve_recipe(s->n, s->k, l->dim, p.nepochs, p.law, 0, 0, &recipe, err) ||
-	    alloc_fit(b, s, l->dim, recipe.n_passes, c->mem, err)) {
+	double workspace;
+	if (emeans_fit_plan(s->n, l->dim, s->k, &p, &recipe, &workspace, err) ||
+	    alloc_fit(b, s, l->dim, recipe.n_passes, err)) {
 		return 1;
 	}
-	float *x = emeans_block_data(b->x);
-	if (to_matrix(s, l, x, err)) {
-		return 1;
-	}
-	emeans_sort_rows(x, emeans_block_data(b->tmp), s->n, l->dim);
-	emeans_block_free(b->tmp);
-	b->tmp = NULL;
-	*out = (emeans_output) {b->c, emeans_block_data(b->labels), b->obj, 0, recipe};
-	return emeans_fit(x, s->n, l->dim, s->k, &p, out, err) != EMEANS_OK;
+	*out = (emeans_output) {b->c, NULL, b->obj, 0, recipe};
+	double matrix = (double)s->n * (double)l->dim * sizeof(float);
+	double least = emeans_external_least(s->n, l->dim, s->k, &recipe, emeans_mem_block_bytes(c->mem));
+	emeans_grant g = emeans_reserve(c->query, matrix + (matrix > workspace ? matrix : workspace), least);
+	int rc = g.fits ? fit_in_memory(s, l, &p, c->mem, out, err)
+	                : fit_external(s, l, &p, c->mem, g.granted, out, err);
+	emeans_reservation_free(g.held);
+	return rc;
 }
 
 static int fit_state(agg_state *s, const emeans_agg_context *c, duckdb_vector result, idx_t row, char *err) {
 	layout l;
-	fit_buffers b = {NULL, NULL, NULL, NULL, NULL};
+	fit_buffers b = {NULL, NULL};
 	emeans_output out;
 	int rc = make_layout(s, s->geometry, &l, err) || fit_model(s, c, &l, &b, &out, err) ||
 	         write_result(result, row, s, &l, &out, err);
@@ -641,6 +765,7 @@ int emeans_points_add(void *state, duckdb_data_chunk input, idx_t first, idx_t e
 	agg_state *s = state;
 	agg_state *pinned[1];
 	update_ctx ctx;
+	s->contiguous = 1;
 	int rc = update_ctx_init(&ctx, input, (pin_list) {mem, pinned, 0, NULL}, err);
 	for (idx_t row = first; rc == 0 && row < end; row++) {
 		int64_t before = s->n;
@@ -825,7 +950,7 @@ int emeans_points_label(void *state, const emeans_agg_context *c, int32_t *label
 		return 1;
 	}
 	layout l;
-	fit_buffers b = {NULL, NULL, NULL, NULL, NULL};
+	fit_buffers b = {NULL, NULL};
 	emeans_output out;
 	// make_layout reads the points, so after the pin
 	int rc = make_layout(s, s->geometry, &l, err) || fit_model(s, c, &l, &b, &out, err) ||

@@ -31,17 +31,19 @@ WHERE t.c = free.c;
 ----
 100	3000000
 
-# One group of all 3M points: the state's capacity doubles to 2^22 points, a single block of 2^22 x 16 bytes =
-# 67 MB, above a 60 MB limit however much else is spilled. The error says so instead of the process taking the memory
-# anyway. (60 MB rather than 30, and one thread, so that DuckDB's own allocations always fit and the
-# failing one is ours: with two, each thread's state reaches 32 MB, and which allocation fails first is a race.)
+# One group of all 3M points. A fit in memory takes the 48 MB matrix and a workspace of 24 bytes per point (the pass's
+# permutation, and the distance and centroid of k-means++ seeding), 72 MB: 120 MB, twice a 60 MB limit. So it runs with
+# its rows in blocks that are spilled, and gives the unlimited result.
 statement ok
 SET memory_limit = '60MB';
 
 statement ok
-SET threads = 1;
+CREATE TABLE limited AS SELECT emeans_agg(p, 4, 1) AS c FROM pts;
 
-statement error
-SELECT emeans_agg(p, 4, 1) FROM pts;
+statement ok
+RESET memory_limit;
+
+query I
+SELECT c = (SELECT emeans_agg(p, 4, 1) FROM pts) FROM limited;
 ----
-could not allocate block
+true
