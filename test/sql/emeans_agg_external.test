@@ -1,0 +1,118 @@
+# name: test/sql/emeans_agg_external.test
+# description: emeans_agg and emeans_cluster_id give the same result when the fit does not get the memory it asks for and keeps its rows in blocks that can be spilled
+# group: [emeans]
+
+require emeans
+
+# Without a temp_directory nothing can be spilled, so a fit that does not fit fails, as before: the 400,000 x 16
+# float32 values are 25.6 MB, and a fit needs at least twice that.
+statement ok
+SET temp_directory = '';
+
+statement ok
+SET memory_limit = '45MB';
+
+statement ok
+SET threads = 2;
+
+statement error
+SELECT emeans_agg(list_transform(range(16), lambda j: ((i * (j + 7)) % 1009)::FLOAT), 4, 1) FROM range(400000) t(i);
+----
+could not allocate block
+
+statement ok
+SET temp_directory = '{TEST_DIR}/emeans_agg_external';
+
+# The same rows with one: less memory than the rows take.
+statement ok
+CREATE TABLE small AS
+SELECT emeans_agg(list_transform(range(16), lambda j: ((i * (j + 7)) % 1009)::FLOAT), 4, 1) AS r FROM range(400000) t(i);
+
+statement ok
+RESET memory_limit;
+
+query II
+SELECT r = (SELECT emeans_agg(list_transform(range(16), lambda j: ((i * (j + 7)) % 1009)::FLOAT), 4, 1)
+            FROM range(400000) t(i)), r.n FROM small;
+----
+true	400000
+
+statement ok
+RESET threads;
+
+# Vectors, points on the plane and on the sphere, in 3 groups, with repeated points and NULLs. 2.5 passes: a fractional
+# one among them.
+statement ok
+CREATE TABLE pts AS
+SELECT i, i % 3 AS g,
+       CASE WHEN i % 11 > 0 THEN [(i * 7919) % 1009, (i * 104729) % 997, i % 97, -(i % 13), i % 2]::DOUBLE[] END AS v,
+       ('POINT(' || (674000 + (i * 7919) % 1009) || ' ' || (6580000 + (i * 104729) % 997) || ')')::GEOMETRY AS xy,
+       ('POINT(' || ((i * 7919) % 360 - 180) || ' ' || ((i * 104729) % 170 - 85) || ')')::GEOMETRY('OGC:CRS84') AS lonlat
+FROM range(60000) t(i);
+
+statement ok
+CREATE MACRO fits() AS TABLE
+SELECT g, emeans_agg(v, 12, 2.5, 3) AS v, emeans_agg(xy, 12, 2.5, 3) AS xy, emeans_agg(lonlat, 12, 2.5, 3) AS lonlat
+FROM pts GROUP BY ROLLUP (g);
+
+statement ok
+CREATE MACRO ids() AS TABLE
+SELECT i, emeans_cluster_id(v, 5, 2) OVER (PARTITION BY g) AS v, emeans_cluster_id(lonlat, 5, 2) OVER (PARTITION BY g) AS p
+FROM pts;
+
+# Frames of 41 rows, each a fit of its own.
+statement ok
+CREATE MACRO frames() AS TABLE
+SELECT i, emeans_agg(xy, 2, 1) OVER (ORDER BY i ROWS BETWEEN 20 PRECEDING AND 20 FOLLOWING) AS r FROM pts WHERE i BETWEEN 100 AND 1099;
+
+statement ok
+CREATE TABLE fits_memory AS FROM fits();
+
+statement ok
+CREATE TABLE ids_memory AS FROM ids();
+
+statement ok
+CREATE TABLE frames_memory AS SELECT * FROM frames() WHERE i BETWEEN 200 AND 999;
+
+# DuckDB's setting for its own operators: work as if nothing fitted.
+statement ok
+SET debug_force_external = true;
+
+query III
+SELECT count(*), count(*) FILTER (WHERE m.v = e.v AND m.xy = e.xy AND m.lonlat = e.lonlat), max(e.lonlat.n)
+FROM fits_memory m JOIN fits() e ON m.g IS NOT DISTINCT FROM e.g;
+----
+4	4	60000
+
+query II
+SELECT count(*), count(*) FILTER (WHERE m.v IS NOT DISTINCT FROM e.v AND m.p = e.p) FROM ids_memory m JOIN ids() e USING (i);
+----
+60000	60000
+
+query II
+SELECT count(*), count(*) FILTER (WHERE m.r = e.r) FROM frames_memory m JOIN frames() e USING (i);
+----
+800	800
+
+# Errors come through this path too.
+statement error
+SELECT emeans_agg(v, 70000) FROM pts;
+----
+k must not exceed n
+
+statement error
+SELECT emeans_agg(CASE WHEN i = 500 THEN ['nan'::FLOAT] ELSE [i::FLOAT] END, 3) FROM pts;
+----
+NaN
+
+statement ok
+RESET debug_force_external;
+
+# operator_memory_limit leaves the fit 2 MB: less than the 55,000 x 5 float32 values (1.1 MB) and the workspace (1.3 MB).
+statement ok
+SET operator_memory_limit = '2MB';
+
+query I
+SELECT bool_and(m.v = e.v) FROM fits_memory m JOIN fits() e ON m.g IS NOT DISTINCT FROM e.g;
+----
+true

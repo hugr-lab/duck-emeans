@@ -180,9 +180,11 @@ tasks. A fit that starts while other partitions of the same window hash group ar
 hash groups do not count each other.
 
 The large buffers come from DuckDB's buffer manager: the float copy of the input, the fit's workspace,
-and `emeans_agg`'s points. They count against `memory_limit`. Between calls, an aggregate's points can
-be written to `temp_directory` when they do not fit. A query that needs more than the limit at once
-fails with DuckDB's out-of-memory error. In one test, 2,000 groups of 50,000 2-D points (1.6 GB of
+and `emeans_agg`'s points. They count against `memory_limit`. An aggregate's points can be written to
+`temp_directory` when they do not fit, and so can the rows of its fit: like DuckDB's sorts and joins it asks
+for memory first, also under `operator_memory_limit`, and works from disk only when it does not get it, with the
+same result. It still needs a batch, the centroids and 8 bytes per row in memory. A query that needs more than
+the limit at once fails with DuckDB's out-of-memory error. In one test, 2,000 groups of 50,000 2-D points (1.6 GB of
 aggregate state) ran under `memory_limit = '500MB'` at a peak RSS of 730–910 MB, against 2.9 GB for the
 earlier malloc build, and took about 40% longer for the spilling. A single `emeans()` fit still needs its
 whole input in memory, as float32 (n × d × 4 bytes), plus about 16 bytes per row of workspace;

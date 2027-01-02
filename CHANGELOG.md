@@ -24,6 +24,9 @@
 - Threads: a large batch's assignment is split across up to `emeans_threads` threads (default: DuckDB's
   `threads` setting), with identical results on any number. POSIX threads, Win32 threads, and one thread
   in WASM.
+- `emeans_agg` works from disk when a fit does not get the memory it needs, as DuckDB's sorts and joins do (`memory_limit`,
+  `operator_memory_limit`, `temp_directory`), with the same result: a million 128-d vectors, 512 MB, under a 200 MB
+  limit. Before, it failed with an out-of-memory error.
 - `emeans_agg` and `emeans_cluster_id` keep vectors as float32 rather than double, as the fit uses them: a
   million 128-d vectors peak at 2.26 GB instead of 3.26 GB, with the same results.
 - Threads: a batch's per-cluster sums and centroid updates are split by ranges of clusters too, with the same

@@ -49,13 +49,10 @@ SELECT count(*), sum(m.r.n) FROM one_grouped o JOIN many_grouped m USING (grp) W
 ----
 3	600000
 
-# The combined state's blocks are unpinned between callbacks, so the buffer manager may write them to the
-# temp directory; finalize pins each one back while it reads it. 600,000 x 4 float32 values are 9.6 MB as
-# stored. Finalize keeps the float32 matrix and its sort buffer (9.6 MB each) and the labels (2.4 MB) pinned,
-# 21.6 MB, then pins the stored blocks one at a time. Capacities double, so a thread that scanned two of the 5
-# row groups holds a 4 MiB block and one that scanned three an 8 MiB block: 21.6 + 8.4 = 30 MB at most.
-# 34 MB leaves room for that on any thread count, while the pinned buffers, the stored blocks and the table
-# (9.6 MB of vectors) together exceed it, so blocks are spilled.
+# The combined state's blocks are unpinned between callbacks, so the buffer manager may write them to the temp
+# directory. 600,000 x 4 float32 values are 9.6 MB, and the table has as much again. A fit in memory takes that matrix
+# and a workspace of 24 bytes per row, 24 MB together: under a 34 MB limit not everything stays in memory, on any
+# number of threads.
 statement ok
 SET threads = 4;
 

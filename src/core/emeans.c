@@ -2,6 +2,7 @@
 
 #include "assign.h"
 #include "emeans_alloc.h"
+#include "external.h"
 #include "parallel.h"
 #include "rng.h"
 
@@ -630,34 +631,49 @@ static void copy_row(run_state *s, int64_t j, int64_t row) {
 // distance, computed, would not have been smaller: the seeds are those of computing every row.
 #define SEED_MARGIN (1.0 + 1e-6)
 
-typedef struct {
-	run_state *s;
-	int64_t j;    // the centroid just chosen
-	double total; // one part only: the sum of min_dist over the rows, in row order
-} seed_task;
-
-static int may_come_closer(const run_state *s, int64_t j, int64_t i) {
-	return j == 0 || s->ws.seed_gap[s->ws.nearest[i]] < 4.0 * SEED_MARGIN * s->ws.min_dist[i];
+static int may_come_closer(const emeans_seed_rows *r, int64_t i) {
+	return r->j == 0 || r->seed_gap[r->nearest[i]] < 4.0 * SEED_MARGIN * r->min_dist[i];
 }
 
-// Rows [lo, lo + count) that may come closer to centroid j: their distances lower min_dist (centroid 0 sets it).
-static void seed_chunk(run_state *s, int64_t j, int64_t lo, int64_t count) {
+int emeans_seed_reaches(const emeans_seed_rows *r, int64_t lo, int64_t count) {
+	for (int64_t i = lo; i < lo + count; i++) {
+		if (may_come_closer(r, i)) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+// At most SEED_CHUNK rows.
+static void seed_chunk(const emeans_seed_rows *r, int64_t lo, int64_t count) {
 	int64_t rows[SEED_CHUNK];
 	double dist[SEED_CHUNK];
 	int64_t m = 0;
 	for (int64_t i = lo; i < lo + count; i++) {
 		rows[m] = i;
-		m += may_come_closer(s, j, i);
+		m += may_come_closer(r, i);
 	}
-	emeans_sq_dist_gather(s->x, s->d, rows, m, s->out->centroids + j * s->d, dist);
+	emeans_sq_dist_gather(r->x, r->d, rows, m, r->centroid, dist);
 	for (int64_t q = 0; q < m; q++) {
 		int64_t i = rows[q];
-		if (j == 0 || dist[q] < s->ws.min_dist[i]) {
-			s->ws.min_dist[i] = dist[q];
-			s->ws.nearest[i] = (int32_t)j;
+		if (r->j == 0 || dist[q] < r->min_dist[i]) {
+			r->min_dist[i] = dist[q];
+			r->nearest[i] = (int32_t)r->j;
 		}
 	}
 }
+
+void emeans_seed_lower(const emeans_seed_rows *r, int64_t lo, int64_t count) {
+	for (int64_t done = 0; done < count; done += SEED_CHUNK) {
+		seed_chunk(r, lo + done, count - done < SEED_CHUNK ? count - done : SEED_CHUNK);
+	}
+}
+
+typedef struct {
+	run_state *s;
+	int64_t j;    // the centroid just chosen
+	double total; // one part only: the sum of min_dist over the rows, in row order
+} seed_task;
 
 // Adds min_dist of rows [lo, lo + count) to *total, in row order.
 static void add_min_dist(const run_state *s, int64_t lo, int64_t count, double *total) {
@@ -672,10 +688,12 @@ static void add_min_dist(const run_state *s, int64_t lo, int64_t count, double *
 static void seed_part(void *arg, int part, int parts) {
 	seed_task *t = arg;
 	run_state *s = t->s;
+	const emeans_seed_rows r = {s->x,           s->d, s->ws.min_dist, s->ws.nearest, s->ws.seed_gap,
+	                            s->out->centroids + t->j * s->d, t->j};
 	int64_t hi = s->n * (part + 1) / parts;
 	for (int64_t lo = s->n * part / parts; lo < hi; lo += SEED_CHUNK) {
 		int64_t count = hi - lo < SEED_CHUNK ? hi - lo : SEED_CHUNK;
-		seed_chunk(s, t->j, lo, count);
+		seed_chunk(&r, lo, count);
 		if (parts == 1) {
 			add_min_dist(s, lo, count, &t->total);
 		}
@@ -704,6 +722,17 @@ static double update_min_dist(run_state *s, int64_t j) {
 	return t.total;
 }
 
+int64_t emeans_seed_land(const double *weights, int64_t count, int64_t base, double *target, int64_t *last) {
+	for (int64_t i = 0; i < count; i++) {
+		*last = weights[i] > 0 ? base + i : *last;
+		*target -= weights[i];
+		if (*target <= 0 && weights[i] > 0) {
+			return i;
+		}
+	}
+	return -1;
+}
+
 // The row a draw lands on when rows are weighted by min_dist; the last row with weight if rounding runs
 // past the end. A total of 0 (every row on a centroid already) gives a uniform draw.
 static int64_t weighted_row(run_state *s, emeans_rng *rng, double total) {
@@ -712,14 +741,8 @@ static int64_t weighted_row(run_state *s, emeans_rng *rng, double total) {
 	}
 	double target = emeans_rng_open01(rng) * total;
 	int64_t last = 0;
-	for (int64_t i = 0; i < s->n; i++) {
-		last = s->ws.min_dist[i] > 0 ? i : last;
-		target -= s->ws.min_dist[i];
-		if (target <= 0 && s->ws.min_dist[i] > 0) {
-			return i;
-		}
-	}
-	return last;
+	int64_t row = emeans_seed_land(s->ws.min_dist, s->n, 0, &target, &last);
+	return row < 0 ? last : row;
 }
 
 // k-means++ (Arthur and Vassilvitskii 2007): a uniform first centroid, then each next one drawn with
@@ -821,25 +844,41 @@ static int clamp_threads(int threads) {
 	return threads < 1 ? 1 : (threads > EMEANS_MAX_THREADS ? EMEANS_MAX_THREADS : threads);
 }
 
+static run_state fit_state(const float *x, int64_t n, int64_t d, int64_t k, const emeans_params *p, emeans_output *out,
+                           char *err) {
+	return (run_state) {.x = x,
+	                    .n = n,
+	                    .d = d,
+	                    .k = k,
+	                    .seed = p->seed,
+	                    .spherical = p->spherical != 0,
+	                    .threads = clamp_threads(p->threads),
+	                    .scratch_floats = emeans_kernel_scratch(d),
+	                    .perm_len = n,
+	                    .min_len = n,
+	                    .nearest_len = p->kmeans_plus_plus && !p->init ? n : 0,
+	                    .params = p,
+	                    .out = out,
+	                    .err = err};
+}
+
+int emeans_fit_plan(int64_t n, int64_t d, int64_t k, const emeans_params *p, emeans_recipe *recipe, double *workspace,
+                    char *err) {
+	run_state s = fit_state(NULL, n, d, k, p, NULL, err);
+	int rc = prepare(&s, p, err);
+	if (rc == EMEANS_OK) {
+		*recipe = s.recipe;
+		*workspace = workspace_bytes(&s, s.recipe.batch_size);
+	}
+	return rc;
+}
+
 int emeans_fit(const float *x, int64_t n, int64_t d, int64_t k, const emeans_params *p, emeans_output *out,
                char *err) {
 	if (!x || !p || !out) {
 		return emeans_error(err, "x, params and output must not be NULL");
 	}
-	run_state s = {.x = x,
-	               .n = n,
-	               .d = d,
-	               .k = k,
-	               .seed = p->seed,
-	               .spherical = p->spherical != 0,
-	               .threads = clamp_threads(p->threads),
-	               .scratch_floats = emeans_kernel_scratch(d),
-	               .perm_len = n,
-	               .min_len = n,
-	               .nearest_len = p->kmeans_plus_plus && !p->init ? n : 0,
-	               .params = p,
-	               .out = out,
-	               .err = err};
+	run_state s = fit_state(x, n, d, k, p, out, err);
 	int rc = prepare(&s, p, err);
 	if (rc != EMEANS_OK) {
 		return rc;

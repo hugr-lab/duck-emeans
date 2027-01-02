@@ -57,6 +57,11 @@ Use `rtk` as a command prefix in this environment (see the user's global instruc
   its window hash group when it starts (at least 1): fewer threads at once, not a bound. On macOS the kernel uses Accelerate's
   `cblas_sgemm` (`EMEANS_USE_ACCELERATE`, set by CMake and the Makefile); `use_blas = 0` forces the
   portable loop, so the tests cover both.
+- `src/core/external.c` (`external.h`): `emeans_fit_external`, the fit with its rows in an `emeans_store`'s blocks, for
+  `emeans_agg` when `emeans_reserve` (DuckDB's `TemporaryMemoryManager`) does not grant a fit in memory. It must give
+  `emeans_fit`'s result to the bit, or the answer would depend on free memory: a change to the seeding, the
+  permutations or the sort in `emeans.c` or `geo.c` needs the same here. `SET debug_force_external = true` forces
+  it in SQL.
 - `src/core/geo.c`: WKB points, geographic CRSs, longitude/latitude to unit vectors, great-circle
   distance, the row sort. `src/functions/emeans_agg.c` (aggregate) and `emeans_geo.c`
   (`emeans_assign_point`) take the point as ANY: a GEOMETRY parameter would cast `GEOMETRY('OGC:CRS84')`

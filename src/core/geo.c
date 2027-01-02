@@ -102,7 +102,7 @@ double emeans_great_circle_m(const float a[3], const float b[3]) {
 // Sorting rows
 //===--------------------------------------------------------------------===//
 
-static int row_less_equal(const float *a, const float *b, int64_t d) {
+int emeans_row_less_equal(const float *a, const float *b, int64_t d) {
 	for (int64_t t = 0; t < d; t++) {
 		if (a[t] != b[t]) {
 			return a[t] < b[t];
@@ -115,7 +115,7 @@ static int row_less_equal(const float *a, const float *b, int64_t d) {
 static void merge(const float *src, float *dst, int64_t lo, int64_t mid, int64_t hi, int64_t d) {
 	int64_t i = lo, j = mid;
 	for (int64_t out = lo; out < hi; out++) {
-		int take_left = i < mid && (j >= hi || row_less_equal(src + i * d, src + j * d, d));
+		int take_left = i < mid && (j >= hi || emeans_row_less_equal(src + i * d, src + j * d, d));
 		const float *from = take_left ? src + (i++) * d : src + (j++) * d;
 		memcpy(dst + out * d, from, (size_t)d * sizeof(float));
 	}
