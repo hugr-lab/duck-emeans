@@ -29,8 +29,9 @@ struct emeans_block {
 	emeans_block *next = nullptr;
 };
 
-// Blocks of one query, on a list through the blocks.
-class BlockList {
+// Blocks of one query, on a list through the blocks. Aligned, so that lists side by side do not share a cache line:
+// 128 bytes, the line of Apple silicon.
+class alignas(128) BlockList {
 public:
 	void Add(emeans_block *b) {
 		std::lock_guard<std::mutex> guard(lock);
@@ -66,7 +67,6 @@ public:
 private:
 	std::mutex lock;
 	emeans_block *first = nullptr;
-	char padding[128]; // keeps the next list's lock off this one's cache line
 };
 
 // The blocks of the connection's running query. DuckDB calls QueryEnd once the query's tasks have finished, so no

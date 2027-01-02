@@ -120,3 +120,6 @@ SELECT memory_usage_bytes FROM duckdb_memory() WHERE tag = 'EXTENSION'
 
 statement ok
 RESET memory_limit;
+
+statement ok
+RESET temp_directory;
