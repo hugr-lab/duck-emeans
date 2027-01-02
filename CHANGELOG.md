@@ -33,6 +33,9 @@
 - Threads: a large batch's assignment is split across up to `emeans_threads` threads (default: DuckDB's
   `threads` setting), with identical results on any number. POSIX threads, Win32 threads, and one thread
   in WASM.
+- Threads: a batch's per-cluster sums and centroid updates are split by ranges of clusters too, with the same
+  results to the bit. A million 128-d vectors into 256 clusters on 18 threads: `emeans()` about 1.3x
+  faster on a loaded machine (docs/BENCHMARK.md).
 - macOS: the kernel's dot products go to Accelerate's `cblas_sgemm`. A million 128-d vectors into 256
   clusters: 1.23 s on 18 threads, 2.44 s on one (was 6.30 s); FAISS takes 2.52 s.
 - A blocked distance kernel (8 rows × 256 centroids, centroids transposed, vectorised by the compiler),

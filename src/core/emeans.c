@@ -46,7 +46,6 @@ typedef struct {
 	donor_key *keys;      // k
 	int32_t *batch_label; // B
 	int32_t *nearest;     // k-means++: the chosen centroid each row is nearest to, n
-	int32_t *touched;     // clusters with n_j > 0 in the current batch, k
 	int32_t *targets;     // dead clusters at a revival, k
 	float *unit;          // spherical: the centroid directions, k x d
 	float *scratch;       // the kernel's scratch, one block per part of a batch (batch_parts), not per thread
@@ -72,7 +71,6 @@ typedef struct {
 	emeans_output *out;
 	workspace ws;
 	emeans_rng revive_rng;
-	int64_t n_touched;
 	int64_t step;
 	int stopped; // the caller's interrupted() said so
 	const emeans_backend *be;
@@ -193,7 +191,7 @@ static double workspace_bytes(const run_state *s, int64_t b) {
 	double per_row = 8.0 * ((double)s->perm_len + (double)s->min_len + (double)s->seed_rows) + 4.0 * (double)s->nearest_len;
 	double blocks = (double)s->seed_blocks, per_block = 8.0 * (3.0 * blocks + (s->seed_rows ? 1.0 : 0.0));
 	return 8.0 * (2.0 * kd + 2.0 * k + (double)b) + 8.0 * 2.0 * k + per_row + per_block + (double)sizeof(donor_key) * k +
-	       4.0 * ((double)b + 2.0 * k) + 4.0 * (2.0 * kd + scratch + (double)s->row_floats) + 4.0 * (kd + k) +
+	       4.0 * ((double)b + k) + 4.0 * (2.0 * kd + scratch + (double)s->row_floats) + 4.0 * (kd + k) +
 	       4.0 * 2.0 * (double)s->d * blocks;
 }
 
@@ -254,7 +252,6 @@ static int workspace_alloc(run_state *s, int64_t b, char *err) {
 	ws->keys = carve(&cursor, k, sizeof(donor_key));
 	ws->batch_label = carve(&cursor, b, sizeof(int32_t));
 	ws->nearest = carve(&cursor, s->nearest_len, sizeof(int32_t));
-	ws->touched = carve(&cursor, k, sizeof(int32_t));
 	ws->targets = carve(&cursor, k, sizeof(int32_t));
 	ws->unit = carve(&cursor, k * d, sizeof(float));
 	ws->scratch = carve(&cursor, batch_parts(s, b) * s->scratch_floats, sizeof(float));
@@ -339,33 +336,39 @@ static void add_row(double *sum, const float *row, int64_t d) {
 	}
 }
 
-// Counts and sums per cluster, the touched list, and the batch objective.
-static double accumulate(run_state *s, const int64_t *rows, int64_t count) {
-	workspace *ws = &s->ws;
+// The batch objective, in row order.
+static double batch_obj(const double *dist, int64_t count) {
 	double obj = 0;
 	for (int64_t i = 0; i < count; i++) {
-		int32_t j = ws->batch_label[i];
-		if (ws->count[j]++ == 0) {
-			ws->touched[s->n_touched++] = j;
-		}
-		add_row(ws->sum + j * s->d, s->x + rows[i] * s->d, s->d);
-		obj += ws->batch_dist[i];
+		obj += dist[i];
 	}
 	return obj;
 }
 
-// In the closing pass: the labels, and the sums and counts the closing means are taken from.
-static void record_closing(run_state *s, const int64_t *rows, int64_t count) {
-	workspace *ws = &s->ws;
+// In the closing pass: each row's label.
+static void record_labels(run_state *s, const int64_t *rows, int64_t count) {
 	for (int64_t i = 0; s->out->labels && i < count; i++) {
-		s->out->labels[rows[i]] = ws->batch_label[i];
+		s->out->labels[rows[i]] = s->ws.batch_label[i];
 	}
-	for (int64_t t = 0; t < s->n_touched; t++) {
-		int64_t j = ws->touched[t];
-		ws->pass_count[j] += ws->count[j];
-		for (int64_t u = 0; u < s->d; u++) {
-			ws->pass_sum[j * s->d + u] += ws->sum[j * s->d + u];
+}
+
+// n_j and s_j for clusters [lo, hi), adding the batch's rows in row order, as one thread would.
+static void sum_clusters(run_state *s, const int64_t *rows, int64_t count, int64_t lo, int64_t hi) {
+	workspace *ws = &s->ws;
+	for (int64_t i = 0; i < count; i++) {
+		int64_t j = ws->batch_label[i];
+		if (j >= lo && j < hi) {
+			ws->count[j]++;
+			add_row(ws->sum + j * s->d, s->x + rows[i] * s->d, s->d);
 		}
+	}
+}
+
+// In the closing pass: cluster j's batch sum and count into those the closing means are taken from.
+static void record_closing(workspace *ws, int64_t j, int64_t d) {
+	ws->pass_count[j] += ws->count[j];
+	for (int64_t u = 0; u < d; u++) {
+		ws->pass_sum[j * d + u] += ws->sum[j * d + u];
 	}
 }
 
@@ -377,22 +380,49 @@ static void move_centroid(float *c, double *sum, int64_t d, double w, double n) 
 	}
 }
 
-// N_j <- (1 - alpha) N_j for every cluster; for those in the batch also N_j += alpha n_j, and the
-// centroid moves by alpha n_j / N_j towards the batch mean.
-static void update(run_state *s, double alpha) {
+// N_j <- (1 - alpha) N_j; if cluster j is in the batch also N_j += alpha n_j, and the centroid moves by
+// alpha n_j / N_j towards the batch mean.
+static void update_cluster(run_state *s, int64_t j, double alpha) {
 	workspace *ws = &s->ws;
-	for (int64_t j = 0; j < s->k; j++) {
-		ws->mass[j] *= 1.0 - alpha;
+	ws->mass[j] *= 1.0 - alpha;
+	if (ws->count[j] == 0) {
+		return;
 	}
-	for (int64_t t = 0; t < s->n_touched; t++) {
-		int64_t j = ws->touched[t];
-		double nj = (double)ws->count[j];
-		ws->mass[j] += alpha * nj;
-		move_centroid(s->out->centroids + j * s->d, ws->sum + j * s->d, s->d, alpha * nj / ws->mass[j], nj);
-		refresh(s, j);
-		ws->count[j] = 0;
+	double nj = (double)ws->count[j];
+	ws->mass[j] += alpha * nj;
+	move_centroid(s->out->centroids + j * s->d, ws->sum + j * s->d, s->d, alpha * nj / ws->mass[j], nj);
+	refresh(s, j);
+	ws->count[j] = 0;
+}
+
+typedef struct {
+	run_state *s;
+	const int64_t *rows;
+	int64_t count;
+	double alpha;
+	int closing;
+} step_task;
+
+// The step after the labels for clusters [lo, hi): sums, closing records and the EMA update. A part writes
+// only its own clusters' counts, sums, masses, centroids and kernel columns, so parts can run concurrently,
+// and each cluster's arithmetic is in the order of the single-threaded step.
+static void step_part(void *arg, int part, int parts) {
+	const step_task *t = arg;
+	run_state *s = t->s;
+	int64_t lo = s->k * part / parts, hi = s->k * (part + 1) / parts;
+	sum_clusters(s, t->rows, t->count, lo, hi);
+	for (int64_t j = lo; j < hi; j++) {
+		if (t->closing && s->ws.count[j] > 0) {
+			record_closing(&s->ws, j, s->d);
+		}
+		update_cluster(s, j, t->alpha);
 	}
-	s->n_touched = 0;
+}
+
+// As many parts as the batch's assignment has, and at most one per cluster.
+static int step_parts(const run_state *s, int64_t count) {
+	int parts = batch_parts(s, count);
+	return (int64_t)parts > s->k ? (int)s->k : parts;
 }
 
 //===--------------------------------------------------------------------===//
@@ -410,11 +440,12 @@ static int cpu_step(void *handle, const int64_t *rows, int64_t count, double alp
 	(void)err;
 	run_state *s = handle;
 	assign_batch(s, rows, count);
-	*obj += accumulate(s, rows, count);
+	*obj += batch_obj(s->ws.batch_dist, count);
 	if (closing) {
-		record_closing(s, rows, count);
+		record_labels(s, rows, count);
 	}
-	update(s, alpha);
+	step_task t = {s, rows, count, alpha, closing};
+	run_parts(s, step_part, &t, step_parts(s, count));
 	return EMEANS_OK;
 }
 

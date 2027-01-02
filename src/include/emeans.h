@@ -91,8 +91,8 @@ typedef struct {
 	int kmeans_plus_plus;    // choose them by k-means++ seeding rather than at random (default 0)
 	double max_work;         // limit on rows x k x d summed over all passes; 0 (default) = none
 	int spherical;           // assign by the largest inner product with the centroid directions (default 0)
-	int threads;             // threads for the assignment of a large batch (default 1); the result does not
-	                         // depend on it
+	int threads;             // threads for a large batch's assignment, sums and centroid updates, and for
+	                         // k-means++ seeding (default 1); the result does not depend on it
 	int constant_step;       // alpha0 at every step instead of the cosine schedule (default 0). With
 	                         // batch_size = n, alpha0 = 1 and unused_threshold = 0 the run is Lloyd's k-means.
 	emeans_frame_fn on_frame; // called before the first step, every frame_every steps, and after closing
@@ -101,9 +101,9 @@ typedef struct {
 	emeans_allocator allocator; // the workspace's; zeroed (default) for calloc
 	int (*interrupted)(void *ctx); // asked once per step and per k-means++ centroid; non-zero stops the
 	void *interrupt_ctx;           // fit with EMEANS_INTERRUPTED. NULL (default): never
-	// Runs fn(arg, part, parts) for every part and returns when all have finished, as emeans_parallel_for
-	// does; for a caller with its own threads (the SQL functions use DuckDB's scheduler). NULL (default):
-	// emeans_parallel_for.
+	// Runs fn(arg, part, parts) exactly once for every part (a part's effect may not be repeatable) and
+	// returns when all have finished, as emeans_parallel_for does; for a caller with its own threads (the
+	// SQL functions use DuckDB's scheduler). NULL (default): emeans_parallel_for.
 	void (*parallel)(void *ctx, emeans_task_fn fn, void *arg, int parts);
 	void *parallel_ctx;
 	const emeans_backend *backend; // NULL (default): emeans_cpu_backend()
