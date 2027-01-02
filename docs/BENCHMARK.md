@@ -167,7 +167,7 @@ the rows nearest to them. Measured on the Apple M4 Max; "before" is k-means++.
 | memory_limit | before | after |
 |---|---:|---:|
 | 40 GB | 1.65 to 1.76 s | 0.92 to 1.63 s |
-| 400 MB | 9.5 to 9.7 s | 3.0 to 3.1 s |
+| 400 MB | 9.5 to 9.7 s | 3.0 to 3.6 s |
 
 The core alone, one epoch, mixtures of 600 clusters, in seconds. The time includes the seeding and the pass; the
 objective is that of the pass, k-means|| / k-means++, below 1 is better. "Portable" is the kernel without Accelerate, as
