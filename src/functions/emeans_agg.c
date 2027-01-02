@@ -30,20 +30,22 @@
 
 #define N_FIELDS 7
 
-// Points that Combine took over from another state: a block of n x dim doubles, unpinned between callbacks.
+// Points that Combine took over from another state: a block of n x dim values (value_size), unpinned between
+// callbacks.
 typedef struct {
 	emeans_block *block;
 	int64_t n;
 } agg_part;
 
-// A group's points live in emeans_mem.h blocks, dim doubles each as given: (x, y), (longitude, latitude)
-// or the vector. Update appends to the state's own block (own of cap rows); Combine moves the source's
-// blocks onto the target's parts without copying a point, and finalize reads them all into the float32
-// matrix it fits. A callback pins the states it touches and unpins them before it returns, so between
-// callbacks the buffer manager may write the points to temp_directory (pin_list).
+// A group's points live in emeans_mem.h blocks, dim values each as given: (x, y) or (longitude, latitude) as
+// doubles, or the vector as the float32 values the list reader gives (value_size). Update appends to the
+// state's own block (own of cap rows); Combine moves the source's blocks onto the target's parts without copying
+// a point, and finalize reads them all into the float32 matrix it fits. A callback pins the states it touches
+// and unpins them before it returns, so between callbacks the buffer manager may write the points to
+// temp_directory (pin_list).
 typedef struct {
 	emeans_block *block;
-	double *rows; // the block's data while pinned, NULL otherwise
+	void *rows; // the block's data while pinned, NULL otherwise
 	int64_t own, cap, dim;
 	int64_t n; // own and parts together
 	agg_part *parts;
@@ -55,6 +57,11 @@ typedef struct {
 	int geometry; // the points were POINT geometries
 	int has_args;
 } agg_state;
+
+// Bytes per stored value: geometries keep their coordinates in double, vectors their float32 values.
+static size_t value_size(const agg_state *s) {
+	return s->geometry ? sizeof(double) : sizeof(float);
+}
 
 //===--------------------------------------------------------------------===//
 // Pinning
@@ -112,14 +119,14 @@ static int set_args(agg_state *s, int64_t k, double nepochs, uint32_t seed, int 
 // no block yet), and the new block is pinned and on the list.
 static int grow(agg_state *s, int64_t need, pin_list *pins, char *err) {
 	int64_t cap = need > 2 * s->cap ? need : 2 * s->cap;
-	emeans_block *grown = emeans_array_block(pins->mem, cap, s->dim, sizeof(double), err);
+	emeans_block *grown = emeans_array_block(pins->mem, cap, s->dim, value_size(s), err);
 	if (!grown) {
 		return 1;
 	}
 	emeans_block_own(pins->owner, grown);
-	double *rows = emeans_block_data(grown);
+	void *rows = emeans_block_data(grown);
 	if (s->own) {
-		memcpy(rows, s->rows, (size_t)(s->own * s->dim) * sizeof(double));
+		memcpy(rows, s->rows, (size_t)(s->own * s->dim) * value_size(s));
 	}
 	if (!s->block) {
 		pins->states[pins->n++] = s;
@@ -141,13 +148,14 @@ static int set_dim(agg_state *s, int64_t dim, char *err) {
 	return 0;
 }
 
-// count rows of dim doubles onto s's own block, growing it.
-static int append_rows(agg_state *s, const double *rows, int64_t count, int64_t dim, pin_list *pins, char *err) {
+// count rows of dim values (value_size) onto s's own block, growing it.
+static int append_rows(agg_state *s, const void *rows, int64_t count, int64_t dim, pin_list *pins, char *err) {
 	int64_t need = s->own + count;
 	if (set_dim(s, dim, err) || pin_state(s, pins, err) || (need > s->cap && grow(s, need, pins, err))) {
 		return 1;
 	}
-	memcpy(s->rows + s->own * dim, rows, (size_t)(count * dim) * sizeof(double));
+	size_t size = value_size(s);
+	memcpy((char *)s->rows + (size_t)(s->own * dim) * size, rows, (size_t)(count * dim) * size);
 	s->own = need;
 	s->n += count;
 	return 0;
@@ -234,37 +242,23 @@ typedef struct {
 	int geographic;
 	arg_columns args;
 	emeans_list_reader reader; // the points, when they are vectors
-	emeans_buffer buf; // a vector point, as read
-	double *row;       // the point as stored
-	int64_t row_cap;
+	emeans_buffer buf; // a vector point, as read: stored as it is
+	double xy[2];      // a geometry point, as read
 	pin_list pins;
 } update_ctx;
 
-static int reserve_row(update_ctx *ctx, int64_t dim, char *err) {
-	if (dim <= ctx->row_cap) {
-		return 0;
-	}
-	double *grown = emeans_array_realloc(ctx->row, dim, 1, sizeof(double));
-	if (!grown) {
-		return emeans_error(err, "out of memory");
-	}
-	ctx->row = grown;
-	ctx->row_cap = dim;
-	return 0;
-}
-
-// The row's point into ctx->row. Returns 0, 1 to skip it, or 2 with an error.
-static int read_point(update_ctx *ctx, idx_t row, int64_t *dim, char *err) {
+// The row's point in *point (ctx->xy or ctx->buf). Returns 0, 1 to skip it, or 2 with an error.
+static int read_point(update_ctx *ctx, idx_t row, const void **point, int64_t *dim, char *err) {
 	if (ctx->geometry) {
 		*dim = 2;
-		return reserve_row(ctx, 2, err) ? 2 : read_geometry(ctx->points, row, ctx->geographic, ctx->row, err);
+		*point = ctx->xy;
+		return read_geometry(ctx->points, row, ctx->geographic, ctx->xy, err);
 	}
-	if (emeans_list_reader_vector(&ctx->reader, row, &ctx->buf, dim, err) || reserve_row(ctx, *dim, err)) {
+	*point = NULL;
+	if (emeans_list_reader_vector(&ctx->reader, row, &ctx->buf, dim, err)) {
 		return 2;
 	}
-	for (int64_t t = 0; t < *dim; t++) {
-		ctx->row[t] = ctx->buf.data[t];
-	}
+	*point = ctx->buf.data;
 	return 0;
 }
 
@@ -275,13 +269,14 @@ static int update_row(idx_t row, update_ctx *ctx, agg_state *s, char *err) {
 	int64_t k, dim = 0;
 	double nepochs;
 	uint32_t seed;
-	int rc = read_point(ctx, row, &dim, err);
+	const void *point;
+	int rc = read_point(ctx, row, &point, &dim, err);
 	if (rc != 0) {
 		return rc == 2;
 	}
 	s->geometry = ctx->geometry;
 	return read_args(&ctx->args, row, &k, &nepochs, &seed, err) ||
-	       set_args(s, k, nepochs, seed, ctx->geographic, err) || append_rows(s, ctx->row, 1, dim, &ctx->pins, err);
+	       set_args(s, k, nepochs, seed, ctx->geographic, err) || append_rows(s, point, 1, dim, &ctx->pins, err);
 }
 
 // The context for a chunk's rows. Returns 0, or 1 with err when the points are neither geometries nor lists of
@@ -305,7 +300,6 @@ static int update_ctx_init(update_ctx *ctx, duckdb_data_chunk input, pin_list pi
 static void update_ctx_free(update_ctx *ctx) {
 	unpin_all(&ctx->pins);
 	emeans_buffer_free(&ctx->buf);
-	free(ctx->row);
 }
 
 int emeans_agg_update(duckdb_data_chunk input, void **states, const emeans_agg_context *c, char *err) {
@@ -424,7 +418,7 @@ typedef struct {
 
 // Calls fn on each block of s's points in turn: the own block (pinned by the caller), then each part, pinned
 // while fn reads it.
-typedef void (*rows_fn)(const agg_state *s, const double *rows, int64_t n, void *arg);
+typedef void (*rows_fn)(const agg_state *s, const void *rows, int64_t n, void *arg);
 
 static int each_block(agg_state *s, rows_fn fn, void *arg, char *err) {
 	fn(s, s->rows, s->own, arg);
@@ -438,7 +432,9 @@ static int each_block(agg_state *s, rows_fn fn, void *arg, char *err) {
 	return 0;
 }
 
-static void lower_origin(const agg_state *s, const double *rows, int64_t n, void *arg) {
+// Planar points: the smallest coordinates.
+static void lower_origin(const agg_state *s, const void *points, int64_t n, void *arg) {
+	const double *rows = points;
 	layout *l = arg;
 	for (int64_t i = 0; i < n; i++) {
 		l->origin[0] = rows[i * s->dim] < l->origin[0] ? rows[i * s->dim] : l->origin[0];
@@ -461,8 +457,8 @@ typedef struct {
 	float *x; // where the next block's rows go
 } matrix_fill;
 
-static void rows_to_matrix(const agg_state *s, const double *rows, int64_t n, void *arg) {
-	matrix_fill *f = arg;
+// Points: unit vectors on the sphere, or offsets from the origin.
+static void points_to_matrix(const agg_state *s, const double *rows, int64_t n, const matrix_fill *f) {
 	for (int64_t i = 0; i < n; i++) {
 		const double *r = rows + i * s->dim;
 		if (s->geographic) {
@@ -472,6 +468,16 @@ static void rows_to_matrix(const agg_state *s, const double *rows, int64_t n, vo
 		for (int64_t t = 0; t < s->dim; t++) {
 			f->x[i * s->dim + t] = (float)(r[t] - (f->l->planar && t < 2 ? f->l->origin[t] : 0.0));
 		}
+	}
+}
+
+// Vectors are stored as the float32 values the matrix takes.
+static void rows_to_matrix(const agg_state *s, const void *rows, int64_t n, void *arg) {
+	matrix_fill *f = arg;
+	if (s->geometry) {
+		points_to_matrix(s, rows, n, f);
+	} else if (n > 0) { // a state with only combined parts has no own rows: rows is NULL
+		memcpy(f->x, rows, (size_t)(n * s->dim) * sizeof(float));
 	}
 	f->x += n * f->l->dim;
 }
@@ -652,7 +658,7 @@ typedef struct {
 	const agg_state *s;
 	const double *q;         // geometries: the centroids as (x, y), or as unit vectors on the sphere
 	const emeans_kernel *kn; // vectors
-	float *scratch;          // vectors: per part, the kernel's scratch, then one row as floats
+	float *scratch;          // vectors: per part, the kernel's scratch
 	int64_t part_floats;
 	int32_t *labels;
 	void *query;  // asked every LABEL_CHECK_ROWS rows whether the query was interrupted (emeans_query.h)
@@ -666,10 +672,11 @@ typedef struct {
 // Labels as emeans_assign_point gives them for emeans_agg's centroids: Euclidean on (x, y), in double.
 static void planar_rows(const label_job *job, int64_t lo, int64_t hi) {
 	const agg_state *s = job->s;
+	const double *rows = s->rows;
 	for (int64_t i = lo; i < hi; i++) {
 		double best_d = INFINITY;
 		for (int64_t j = 0; j < s->k; j++) {
-			double dx = s->rows[2 * i] - job->q[2 * j], dy = s->rows[2 * i + 1] - job->q[2 * j + 1];
+			double dx = rows[2 * i] - job->q[2 * j], dy = rows[2 * i + 1] - job->q[2 * j + 1];
 			double d = dx * dx + dy * dy;
 			if (d < best_d) {
 				best_d = d;
@@ -682,9 +689,10 @@ static void planar_rows(const label_job *job, int64_t lo, int64_t hi) {
 // The same along the sphere, with the great-circle distance in double, against the centroids' unit vectors.
 static void geographic_rows(const label_job *job, int64_t lo, int64_t hi) {
 	const agg_state *s = job->s;
+	const double *rows = s->rows;
 	for (int64_t i = lo; i < hi; i++) {
 		double p[3], best_d = INFINITY;
-		emeans_lonlat_to_unit_d(s->rows[2 * i], s->rows[2 * i + 1], p);
+		emeans_lonlat_to_unit_d(rows[2 * i], rows[2 * i + 1], p);
 		for (int64_t j = 0; j < s->k; j++) {
 			double d = emeans_great_circle_m_d(p, job->q + 3 * j);
 			if (d < best_d) {
@@ -697,14 +705,9 @@ static void geographic_rows(const label_job *job, int64_t lo, int64_t hi) {
 
 // Vectors as emeans_assign labels them: the float32 kernel against the float centroids, one row per call.
 static void vector_rows(const label_job *job, int64_t lo, int64_t hi, float *scratch) {
-	const agg_state *s = job->s;
-	float *x = scratch + emeans_kernel_scratch(s->dim);
-	const int64_t first = 0;
+	const float *rows = job->s->rows;
 	for (int64_t i = lo; i < hi; i++) {
-		for (int64_t t = 0; t < s->dim; t++) {
-			x[t] = (float)s->rows[i * s->dim + t];
-		}
-		emeans_kernel_nearest(job->kn, x, &first, 1, &job->labels[i], scratch);
+		emeans_kernel_nearest(job->kn, rows, &i, 1, &job->labels[i], scratch);
 		job->labels[i]++;
 	}
 }
@@ -740,7 +743,7 @@ static int label_parts(const agg_state *s, int threads) {
 
 static int label_vectors(label_job *job, const float *c, int parts, char *err) {
 	const agg_state *s = job->s;
-	job->part_floats = emeans_kernel_scratch(s->dim) + s->dim;
+	job->part_floats = emeans_kernel_scratch(s->dim);
 	float *ct = emeans_array_malloc(s->k, s->dim, sizeof(float)), *bias = emeans_array_malloc(s->k, 1, sizeof(float));
 	job->scratch = emeans_array_malloc(parts, job->part_floats, sizeof(float));
 	int rc = !ct || !bias || !job->scratch ? emeans_error(err, "out of memory") : 0;

@@ -50,13 +50,17 @@ SELECT count(*), sum(m.r.n) FROM one_grouped o JOIN many_grouped m USING (grp) W
 3	600000
 
 # The combined state's blocks are unpinned between callbacks, so the buffer manager may write them to the
-# temp directory; finalize pins each one back while it reads it. 600,000 x 4 doubles are 19 MB, the float32
-# matrix and its sort buffer 9.6 MB each: under a 40 MB limit on 4 threads, some blocks are spilled.
+# temp directory; finalize pins each one back while it reads it. 600,000 x 4 float32 values are 9.6 MB as
+# stored. Finalize keeps the float32 matrix and its sort buffer (9.6 MB each) and the labels (2.4 MB) pinned,
+# 21.6 MB, then pins the stored blocks one at a time. Capacities double, so a thread that scanned two of the 5
+# row groups holds a 4 MiB block and one that scanned three an 8 MiB block: 21.6 + 8.4 = 30 MB at most.
+# 34 MB leaves room for that on any thread count, while the pinned buffers, the stored blocks and the table
+# (9.6 MB of vectors) together exceed it, so blocks are spilled.
 statement ok
 SET threads = 4;
 
 statement ok
-SET memory_limit = '40MB';
+SET memory_limit = '34MB';
 
 query I
 SELECT one.r = t.r FROM one, (SELECT emeans_agg(v, 5, 1, 11) AS r FROM vecs) t
