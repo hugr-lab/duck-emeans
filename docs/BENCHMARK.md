@@ -117,6 +117,23 @@ reaches the C code through DuckDB's cast to FLOAT[] (`ArrayToList`), which these
 Results are the same to the byte. `SET preserve_insertion_order = false` made no difference to time or
 peak memory for `emeans_agg` (a single aggregate row keeps no order).
 
+`emeans_agg` kept every value of a vector as a double, though the list reader gives float32 values (DOUBLE
+lists included) and the fit takes float32: since 2026-12-31 vectors are stored as those floats, and points
+stay in double. Measured on 31 December 2026 on the same machine, 18 threads, k = 256, best of 3 alternating
+runs, main at e722c6d against this change, on a loaded machine (load average 10 to 30):
+
+| call | n × d | before | after | peak RSS before | after |
+|---|---|---:|---:|---:|---:|
+| `emeans_agg`, FLOAT[128] | 1,000,000 × 128 | 4.13 s | 3.74 s | 3.26 GB | 2.26 GB |
+| `emeans_agg`, DOUBLE[] | 1,000,000 × 128 | 4.70 s | 5.39 s | 3.30 GB | 2.29 GB |
+| `emeans_agg`, FLOAT[] | 1,000,000 × 16 | 1.78 s | 1.66 s | 0.69 GB | 0.57 GB |
+| `emeans_cluster_id`, FLOAT[128] | 1,000,000 × 128 | 5.16 s | 4.92 s | 3.90 GB | 3.39 GB |
+
+The times are within the load's noise (the DOUBLE[] row is one run each); points do not change. With
+`memory_limit = '1.5GB'` the FLOAT[128] aggregate now peaks at 2.28 GB resident instead of 3.26 GB; at 1 GB it
+still fails in finalize, which holds the stored points, the float32 matrix and the matrix's sort buffer at
+once. Results are the same to the byte.
+
 ## k-means++ seeding (`emeans_agg`, `emeans_cluster_id`)
 
 The aggregate and the window function start from k-means++ seeds, which take one pass over the rows per
@@ -159,6 +176,9 @@ through BLAS), which changes the seeds.
 
 ### Performance history
 
+- 2026-12-31, `emeans_agg` and `emeans_cluster_id` store vectors as float32, not double: 1,000,000 × 128,
+  18 threads, peak RSS 3.26 → 2.26 GB for the aggregate and 3.90 → 3.39 GB for the window function (table in
+  "Reading the input and combining"). Same results to the bit.
 - 2026-12-29, the step after the assignment (per-cluster sums, closing sums, EMA update) split by ranges of
   clusters, each part adding its clusters' rows in row order: 1,000,000 × 128, k = 256, 18 threads,
   alternating runs against the previous build, best of 5, on a loaded machine (load average 13 to 32):
