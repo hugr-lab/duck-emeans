@@ -73,3 +73,16 @@ void emeans_seed_lower(const emeans_seed_rows *r, int64_t lo, int64_t count);
 // u x the total, last at 0. Returns the index in weights the draw lands on, or -1 to go on with the next piece;
 // after the last piece the draw is row `last` (base + index), where rounding ran past the end.
 int64_t emeans_seed_land(const double *weights, int64_t count, int64_t base, double *target, int64_t *last);
+
+// k-means++ draws walk the rows in chunks of EMEANS_DRAW_ROWS: a chunk's sum is its rows' weights added in row
+// order from 0, and the total is the chunks' sums added in chunk order. A fit that recomputes only some rows' weights
+// then recomputes only their chunks' sums, and every fit (emeans_fit on all rows or on blocks, emeans_fit_external)
+// draws the same rows. The draw: emeans_draw_chunk finds the chunk, then emeans_seed_land its row, with last at the
+// chunk's first row.
+#define EMEANS_DRAW_ROWS 64
+int64_t emeans_draw_chunks(int64_t n);
+double emeans_draw_chunk_sum(const double *weights, int64_t count);
+double emeans_draw_total(const double *chunk_sum, int64_t chunks);
+// The chunk a draw with 0 < target <= total lands in, target lowered by the sums of the chunks before it. If rounding
+// runs past the end, the last chunk with weight, and target becomes INFINITY (the chunk's last row with weight).
+int64_t emeans_draw_chunk(const double *chunk_sum, int64_t chunks, double *target);

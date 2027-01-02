@@ -4,6 +4,22 @@
 
 - Fixed a crash in `emeans_agg` over a moving window frame on several threads (0.1.1 has it too): combining
   states pinned the source state in place, though DuckDB's window segment tree shares it between threads.
+- Points (d <= 3) are faster at large k, with the same labels. `emeans_cluster_id` labels every row through
+  a kd-tree over the centroids instead of a scan of all k, exact (the lowest index among equally near
+  centroids, as before); geographic points are compared by chord length between unit vectors, which orders
+  centroids as the great-circle distance does, so no `atan2` per pair. `emeans_assign_point` chooses by the
+  same distances, so the two still agree. On 648,740 Swedish places (Overture), labelling alone: 9× faster
+  in SWEREF99 TM at k = 1024, 145× on the sphere.
+- k-means++ on points (`emeans_agg`, `emeans_cluster_id`) at k >= 128 revisits only the blocks of rows a new
+  centroid can change: the rows are put in kd order in blocks of 64 with bounding boxes, and each row's distance to
+  its nearest seed is exactly what the full pass gave. Below k = 128 the full pass is kept.
+- k-means++ draws walk the rows in chunks of 64: the total weight is the chunks' sums added in order, so a fit
+  recomputes only the sums of chunks whose rows changed, and no step runs over all rows on one thread. The start
+  centroids stay the same for the same seed, except where a draw falls so close to the boundary between two rows that
+  the rounding of the sums decides it. They do not depend on the thread count, nor on whether `emeans_agg` works from
+  disk or in memory. `emeans_agg` over 1M planar points, one pass: at k = 4096 8.4 s with the
+  full pass in row order (as on main before this change), 1.35 s now (4.1 s for the full pass alone); at k = 1024
+  2.7 s and 1.17 s.
 - Fixed memory that stayed allocated until the database closed when `emeans_agg` failed over a moving window frame
   (0.1.1 has it too): DuckDB does not destroy the frame states after an error, so the points' memory now belongs
   to the query and goes back when it ends.

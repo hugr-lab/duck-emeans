@@ -60,6 +60,16 @@ Use `rtk` as a command prefix in this environment (see the user's global instruc
 - `src/core/seed.c` (`seed.h`): k-means|| seeding, one code for `emeans_fit` and `emeans_fit_external`, and
   `emeans_choose_seeding`, which picks it or k-means++ for `emeans_agg` from n, d, k and the settings (`emeans_agg_seeding`,
   `emeans_agg_seeding_threshold`): the choice must not depend on memory or threads, or the result would.
+- `src/core/spatial.c`: for points (d <= 3), the kd order, the exact kd-tree nearest centroid that labels
+  `emeans_agg`/`emeans_cluster_id` rows (in parts, as the labels' threads split them), and `emeans_seed_blocks`,
+  k-means++ over blocks of rows with bounding boxes, used for d <= 3 at k >= 128 (`SEED_BLOCKS_MIN_K`; below it the
+  full pass is faster). A bound only rules something out after lowering it by `EMEANS_BOUND_MARGIN`, so rounding
+  never changes a label or a min_dist (test_kdtree_nearest, test_seed_blocks). The blocks only choose which rows to
+  recompute: min_dist stays by row, and the draw goes through sums over chunks of `EMEANS_DRAW_ROWS` consecutive rows
+  (`external.h`), of which the blocks recompute only those they touched. Every k-means++ fit (all rows, blocks,
+  `emeans_fit_external`) sums and draws through the same chunks, so the seeds agree to the bit
+  (test_external_matches_fit). Ordering the rows asks the query's
+  interrupt callback on ranges of 65,536 rows or more.
 - `src/core/external.c` (`external.h`): `emeans_fit_external`, the fit with its rows in an `emeans_store`'s blocks, for
   `emeans_agg` when `emeans_reserve` (DuckDB's `TemporaryMemoryManager`) does not grant a fit in memory. It must give
   `emeans_fit`'s result to the bit, or the answer would depend on free memory: a change to the seeding, the

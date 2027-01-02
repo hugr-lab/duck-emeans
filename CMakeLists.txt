@@ -24,6 +24,7 @@ set(EXTENSION_SOURCES
         src/core/seed.c
         src/core/external.c
         src/core/geo.c
+        src/core/spatial.c
         # SQL surface: vector I/O and function registration
         src/functions/vec_io.c
         src/functions/emeans_recipe.c

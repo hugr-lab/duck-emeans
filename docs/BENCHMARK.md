@@ -200,7 +200,8 @@ the run (profiled with macOS `sample`), against 2% for reading the input. Three 
 seeds and results to the bit:
 
 - the pass is split across `emeans_threads` parts, by the same rule as a batch (at least 4 million units of
-  work, here n × d, per part), and the total weight is summed afterwards in row order on one thread, so the
+  work, here n × d, per part), and the total weight is summed afterwards in row order on one thread (since January
+  2027: each part sums its chunks of 64 rows, and one thread adds the chunks' sums in order), so the
   draws do not depend on the thread count;
 - the distances are computed 8 rows at a time (`emeans_sq_dist_gather`): each row keeps its own sum, in the
   same order as `emeans_sq_dist`, so the dependent additions of 8 rows overlap. Every row goes through that

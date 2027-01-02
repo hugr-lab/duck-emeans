@@ -422,7 +422,8 @@ typedef struct {
 	double *seed_gap; // k
 	void **handles;   // of the groups
 	int64_t groups, per;
-	int64_t j; // the centroid just chosen
+	int64_t j;         // the centroid just chosen
+	double *chunk_sum; // the sum of min_dist over each chunk of EMEANS_DRAW_ROWS rows, in memory
 } seeding;
 
 typedef struct {
@@ -502,20 +503,24 @@ static int seed_parts(const seeding *s) {
 	return (int)clamp((double)s->f->n * (double)s->f->d / WORK_PER_THREAD, 1, most < 1 ? 1 : most);
 }
 
-// The sum of min_dist in row order, as emeans_fit adds it: the draws depend on its last bit.
+// The chunks' sums of min_dist and their total, as emeans_fit adds them: each chunk's rows in row order from 0 (a
+// chunk may span two groups), then the chunks in order. The draws depend on the last bit.
 static int sum_min_dist(const seeding *s, double *total) {
-	*total = 0;
+	int64_t chunks = emeans_draw_chunks(s->f->n);
+	memset(s->chunk_sum, 0, (size_t)chunks * sizeof(double));
 	for (int64_t g = 0; g < s->groups; g++) {
 		double *min_dist;
 		int rc = group_pin(s, g, &min_dist, s->f->err);
 		if (rc != EMEANS_OK) {
 			return rc;
 		}
+		int64_t base = g * group_rows(s);
 		for (int64_t i = 0; i < group_count(s, g); i++) {
-			*total += min_dist[i];
+			s->chunk_sum[(base + i) / EMEANS_DRAW_ROWS] += min_dist[i];
 		}
 		group_unpin(s, g);
 	}
+	*total = emeans_draw_total(s->chunk_sum, chunks);
 	return EMEANS_OK;
 }
 
@@ -538,25 +543,38 @@ static int lower_min_dist(const seeding *s, part_result *results, double *total)
 	return sum_min_dist(s, total);
 }
 
-// weighted_row of emeans.c, over the groups.
+// Lands the draw among rows [lo, hi) of group g; sets *row and returns 1 when it lands.
+static int land_in_group(const seeding *s, int64_t g, int64_t lo, int64_t hi, double *target, int64_t *row, int *rc) {
+	double *min_dist;
+	*rc = group_pin(s, g, &min_dist, s->f->err);
+	if (*rc != EMEANS_OK) {
+		return 0;
+	}
+	int64_t base = g * group_rows(s), end = base + group_rows(s);
+	int64_t from = lo > base ? lo : base, to = hi < end ? hi : end;
+	int64_t at = emeans_seed_land(min_dist + (from - base), to - from, from, target, row);
+	group_unpin(s, g);
+	*row = at < 0 ? *row : from + at;
+	return at >= 0;
+}
+
+// weighted_row of emeans.c: the chunk from the sums in memory, then its rows, in one group or two.
 static int draw_row(const seeding *s, emeans_rng *rng, double total, int64_t *row) {
 	if (!(total > 0)) {
 		*row = (int64_t)emeans_rng_below(rng, (uint64_t)s->f->n);
 		return EMEANS_OK;
 	}
 	double target = emeans_rng_open01(rng) * total;
-	*row = 0; // the last row with weight so far
-	int64_t at = -1;
-	for (int64_t g = 0; at < 0 && g < s->groups; g++) {
-		double *min_dist;
-		int rc = group_pin(s, g, &min_dist, s->f->err);
-		if (rc != EMEANS_OK) {
-			return rc;
+	int64_t lo = emeans_draw_chunk(s->chunk_sum, emeans_draw_chunks(s->f->n), &target) * EMEANS_DRAW_ROWS;
+	int64_t hi = s->f->n - lo < EMEANS_DRAW_ROWS ? s->f->n : lo + EMEANS_DRAW_ROWS;
+	*row = lo; // the last row with weight so far
+	int rc = EMEANS_OK;
+	for (int64_t g = lo / group_rows(s); g * group_rows(s) < hi; g++) {
+		if (land_in_group(s, g, lo, hi, &target, row, &rc) || rc != EMEANS_OK) {
+			break;
 		}
-		at = emeans_seed_land(min_dist, group_count(s, g), g * group_rows(s), &target, row);
-		group_unpin(s, g);
 	}
-	return EMEANS_OK;
+	return rc;
 }
 
 // Row `row` as centroid j.
@@ -618,12 +636,14 @@ static void free_groups(seeding *s) {
 
 // emeans_fit's k-means++ start into c.
 static int seed_plus_plus(const ext_fit *f, float *c) {
-	seeding s = {f, c, emeans_calloc((size_t)f->k, sizeof(double)), NULL, 0, 0, 0};
+	seeding s = {f, c, emeans_calloc((size_t)f->k, sizeof(double)), NULL, 0, 0, 0,
+	             emeans_calloc((size_t)emeans_draw_chunks(f->n), sizeof(double))};
 	part_result *results = emeans_calloc(EMEANS_MAX_THREADS, sizeof(part_result));
-	int rc = s.seed_gap && results ? alloc_groups(&s) : out_of_memory(f->err);
+	int rc = s.seed_gap && s.chunk_sum && results ? alloc_groups(&s) : out_of_memory(f->err);
 	rc = rc ? rc : choose_centroids(&s, results);
 	free_groups(&s);
 	free(s.seed_gap);
+	free(s.chunk_sum);
 	free(results);
 	return rc;
 }

@@ -6,6 +6,7 @@
 #include "parallel.h"
 #include "rng.h"
 #include "seed.h"
+#include "spatial.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -37,7 +38,14 @@ typedef struct {
 	int64_t *pass_count;  // counts of the closing pass, k
 	int64_t *perm;        // the pass permutation, n; streaming: 0, 1, ..., B - 1
 	double *min_dist;     // seeding: each row's squared distance to the nearest chosen centroid, n
+	double *draw_sum;     // k-means++: the sum of min_dist over each chunk of EMEANS_DRAW_ROWS rows
 	double *seed_gap;     // k-means++: squared distance from the newest centroid to each chosen before it, k
+	int64_t *seed_order;  // k-means++ on points: the rows in kd order, n (min_dist stays by row)
+	int64_t *seed_start;  // ... block b is seed_order[seed_start[b], seed_start[b + 1]), blocks + 1
+	double *seed_max;     // ... the largest min_dist in each block
+	float *seed_box;      // ... each block's bounding box: d lows, then d highs
+	int64_t *seed_touched; // ... the chunks whose draw_sum is out of date, and a flag per chunk
+	uint8_t *seed_dirty;
 	float *rows;          // streaming: the rows of the batch being filled, B x d
 	donor_key *keys;      // k
 	int32_t *batch_label; // B
@@ -57,7 +65,9 @@ typedef struct {
 	int64_t scratch_floats; // per part of a batch
 	int64_t perm_len;       // rows in ws.perm: n, or B when streaming
 	int64_t min_len;        // rows in ws.min_dist: n, or 0 when streaming
-	int64_t nearest_len;    // rows in ws.nearest: n when seeding, else 0
+	int64_t nearest_len;    // rows in ws.nearest: n when seeding (k-means++ on blocks: 0), else 0
+	int64_t seed_rows;      // rows in ws.seed_order: n for k-means++ on points (d <= 3), else 0
+	int64_t seed_blocks;    // room for blocks in the seed_* arrays (0 when seed_rows is 0)
 	int64_t row_floats;     // floats in ws.rows: 0, or B x d when streaming
 	const emeans_params *params;
 	int64_t rows_done;      // rows assigned so far, for the epoch of a frame
@@ -190,9 +200,13 @@ static int batch_parts(const run_state *s, int64_t count);
 static double workspace_bytes(const run_state *s, int64_t b) {
 	double k = (double)s->k, kd = k * (double)s->d;
 	double scratch = (double)batch_parts(s, b) * (double)s->scratch_floats;
-	double per_row = 8.0 * ((double)s->perm_len + (double)s->min_len) + 4.0 * (double)s->nearest_len;
-	return 8.0 * (2.0 * kd + 2.0 * k + (double)b) + 8.0 * 2.0 * k + per_row + (double)sizeof(donor_key) * k +
-	       4.0 * ((double)b + k) + 4.0 * (2.0 * kd + scratch + (double)s->row_floats) + 4.0 * (kd + k);
+	double per_row = 8.0 * ((double)s->perm_len + (double)s->min_len + (double)s->seed_rows) + 4.0 * (double)s->nearest_len;
+	double chunks = (double)emeans_draw_chunks(s->min_len), seed_chunks = (double)emeans_draw_chunks(s->seed_rows);
+	per_row += 8.0 * chunks + 9.0 * seed_chunks;
+	double blocks = (double)s->seed_blocks, per_block = 8.0 * (2.0 * blocks + (s->seed_rows ? 1.0 : 0.0));
+	return 8.0 * (2.0 * kd + 2.0 * k + (double)b) + 8.0 * 2.0 * k + per_row + per_block + (double)sizeof(donor_key) * k +
+	       4.0 * ((double)b + k) + 4.0 * (2.0 * kd + scratch + (double)s->row_floats) + 4.0 * (kd + k) +
+	       4.0 * 2.0 * (double)s->d * blocks;
 }
 
 static void *carve(char **cursor, int64_t count, size_t size) {
@@ -244,7 +258,12 @@ static int workspace_alloc(run_state *s, int64_t b, char *err) {
 	ws->pass_count = carve(&cursor, k, sizeof(int64_t));
 	ws->perm = carve(&cursor, s->perm_len, sizeof(int64_t));
 	ws->min_dist = carve(&cursor, s->min_len, sizeof(double));
+	ws->draw_sum = carve(&cursor, emeans_draw_chunks(s->min_len), sizeof(double));
 	ws->seed_gap = carve(&cursor, k, sizeof(double));
+	ws->seed_order = carve(&cursor, s->seed_rows, sizeof(int64_t));
+	ws->seed_start = carve(&cursor, s->seed_rows ? s->seed_blocks + 1 : 0, sizeof(int64_t));
+	ws->seed_max = carve(&cursor, s->seed_blocks, sizeof(double));
+	ws->seed_touched = carve(&cursor, emeans_draw_chunks(s->seed_rows), sizeof(int64_t));
 	ws->keys = carve(&cursor, k, sizeof(donor_key));
 	ws->batch_label = carve(&cursor, b, sizeof(int32_t));
 	ws->nearest = carve(&cursor, s->nearest_len, sizeof(int32_t));
@@ -254,6 +273,8 @@ static int workspace_alloc(run_state *s, int64_t b, char *err) {
 	ws->rows = carve(&cursor, s->row_floats, sizeof(float));
 	float *ct = carve(&cursor, k * d, sizeof(float));
 	float *bias = carve(&cursor, k, sizeof(float));
+	ws->seed_box = carve(&cursor, 2 * d * s->seed_blocks, sizeof(float));
+	ws->seed_dirty = carve(&cursor, emeans_draw_chunks(s->seed_rows), sizeof(uint8_t));
 	emeans_kernel_init(&ws->kernel, ct, bias, k, d, s->spherical);
 	return 0;
 }
@@ -671,31 +692,59 @@ void emeans_seed_lower(const emeans_seed_rows *r, int64_t lo, int64_t count) {
 
 typedef struct {
 	run_state *s;
-	int64_t j;    // the centroid just chosen
-	double total; // one part only: the sum of min_dist over the rows, in row order
+	int64_t j; // the centroid just chosen
 } seed_task;
 
-// Adds min_dist of rows [lo, lo + count) to *total, in row order.
-static void add_min_dist(const run_state *s, int64_t lo, int64_t count, double *total) {
-	for (int64_t i = lo; i < lo + count; i++) {
-		*total += s->ws.min_dist[i];
-	}
+int64_t emeans_draw_chunks(int64_t n) {
+	return (n + EMEANS_DRAW_ROWS - 1) / EMEANS_DRAW_ROWS;
 }
 
-// The part's rows, a chunk at a time. Ranges are disjoint and the rest is only read, so parts can run
-// concurrently. A single part also sums min_dist chunk by chunk, while the chunk is in cache: the same additions
-// in the same order as a pass over all rows afterwards.
+double emeans_draw_chunk_sum(const double *weights, int64_t count) {
+	double sum = 0;
+	for (int64_t i = 0; i < count; i++) {
+		sum += weights[i];
+	}
+	return sum;
+}
+
+double emeans_draw_total(const double *chunk_sum, int64_t chunks) {
+	return emeans_draw_chunk_sum(chunk_sum, chunks);
+}
+
+int64_t emeans_draw_chunk(const double *chunk_sum, int64_t chunks, double *target) {
+	int64_t last = 0;
+	for (int64_t c = 0; c < chunks; c++) {
+		last = chunk_sum[c] > 0 ? c : last;
+		if (*target <= chunk_sum[c] && chunk_sum[c] > 0) {
+			return c;
+		}
+		*target -= chunk_sum[c];
+	}
+	*target = INFINITY;
+	return last;
+}
+
+// draw_sum of chunk c from min_dist.
+static void sum_chunk(const run_state *s, int64_t c) {
+	int64_t lo = c * EMEANS_DRAW_ROWS, count = s->n - lo < EMEANS_DRAW_ROWS ? s->n - lo : EMEANS_DRAW_ROWS;
+	s->ws.draw_sum[c] = emeans_draw_chunk_sum(s->ws.min_dist + lo, count);
+}
+
+// The part's rows, SEED_CHUNK at a time, then their chunks' sums while the rows are in cache. Parts take whole
+// chunks of EMEANS_DRAW_ROWS and the rest is only read, so parts can run concurrently.
 static void seed_part(void *arg, int part, int parts) {
 	seed_task *t = arg;
 	run_state *s = t->s;
 	const emeans_seed_rows r = {s->x,           s->d, s->ws.min_dist, s->ws.nearest, s->ws.seed_gap,
 	                            s->out->centroids + t->j * s->d, t->j};
-	int64_t hi = s->n * (part + 1) / parts;
-	for (int64_t lo = s->n * part / parts; lo < hi; lo += SEED_CHUNK) {
+	int64_t chunks = emeans_draw_chunks(s->n);
+	int64_t hi = chunks * (part + 1) / parts * EMEANS_DRAW_ROWS;
+	hi = hi < s->n ? hi : s->n;
+	for (int64_t lo = chunks * part / parts * EMEANS_DRAW_ROWS; lo < hi; lo += SEED_CHUNK) {
 		int64_t count = hi - lo < SEED_CHUNK ? hi - lo : SEED_CHUNK;
 		seed_chunk(&r, lo, count);
-		if (parts == 1) {
-			add_min_dist(s, lo, count, &t->total);
+		for (int64_t c = lo / EMEANS_DRAW_ROWS; c * EMEANS_DRAW_ROWS < lo + count; c++) {
+			sum_chunk(s, c);
 		}
 	}
 }
@@ -709,17 +758,14 @@ static void seed_gaps(run_state *s, int64_t j) {
 }
 
 // Lowers each row's distance to the nearest chosen centroid with centroid j; returns the new total. The
-// distances are computed in parts, passing over rows that cannot come closer, and the total in row order on
-// this thread, so the draws do not depend on the number of threads.
+// distances and the chunks' sums are computed in parts, passing over rows that cannot come closer, and the total
+// from the chunks' sums in order on this thread, so the draws do not depend on the number of threads.
 static double update_min_dist(run_state *s, int64_t j) {
-	seed_task t = {s, j, 0};
+	seed_task t = {s, j};
 	seed_gaps(s, j);
 	int parts = parts_for(s, (double)s->n * (double)s->d);
 	run_parts(s, seed_part, &t, parts);
-	if (parts > 1) {
-		add_min_dist(s, 0, s->n, &t.total);
-	}
-	return t.total;
+	return emeans_draw_total(s->ws.draw_sum, emeans_draw_chunks(s->n));
 }
 
 int64_t emeans_seed_land(const double *weights, int64_t count, int64_t base, double *target, int64_t *last) {
@@ -733,22 +779,72 @@ int64_t emeans_seed_land(const double *weights, int64_t count, int64_t base, dou
 	return -1;
 }
 
-// The row a draw lands on when rows are weighted by min_dist; the last row with weight if rounding runs
-// past the end. A total of 0 (every row on a centroid already) gives a uniform draw.
+// The row a draw lands on when rows are weighted by min_dist, through the chunks' sums (EMEANS_DRAW_ROWS); the
+// last row with weight if rounding runs past the end. A total of 0 (every row on a centroid already) gives a uniform draw.
 static int64_t weighted_row(run_state *s, emeans_rng *rng, double total) {
 	if (!(total > 0)) {
 		return (int64_t)emeans_rng_below(rng, (uint64_t)s->n);
 	}
 	double target = emeans_rng_open01(rng) * total;
-	int64_t last = 0;
-	int64_t row = emeans_seed_land(s->ws.min_dist, s->n, 0, &target, &last);
-	return row < 0 ? last : row;
+	int64_t c = emeans_draw_chunk(s->ws.draw_sum, emeans_draw_chunks(s->n), &target), lo = c * EMEANS_DRAW_ROWS;
+	int64_t last = lo, count = s->n - lo < EMEANS_DRAW_ROWS ? s->n - lo : EMEANS_DRAW_ROWS;
+	int64_t row = emeans_seed_land(s->ws.min_dist + lo, count, lo, &target, &last);
+	return row < 0 ? last : lo + row;
+}
+
+// k-means++ on points (d <= 3): the rows in blocks of a kd order (emeans_seed_blocks, spatial.h), so a new
+// centroid only recomputes the rows of the blocks it can change, and the sums of the chunks those rows are in.
+// min_dist is kept by row and the draw is the full pass's (weighted_row), so the seeds are the full pass's to the
+// bit, as emeans_fit_external's are.
+static emeans_seed_blocks seed_blocks(run_state *s) {
+	return (emeans_seed_blocks) {.x = s->x,
+	                             .n = s->n,
+	                             .d = s->d,
+	                             .order = s->ws.seed_order,
+	                             .start = s->ws.seed_start,
+	                             .min_dist = s->ws.min_dist,
+	                             .max = s->ws.seed_max,
+	                             .box = s->ws.seed_box,
+	                             .chunk_rows = EMEANS_DRAW_ROWS,
+	                             .dirty = s->ws.seed_dirty,
+	                             .touched = s->ws.seed_touched,
+	                             .interrupted = s->params->interrupted,
+	                             .interrupt_ctx = s->params->interrupt_ctx};
+}
+
+static double seed_blocks_total(run_state *s, emeans_seed_blocks *sb, int64_t j) {
+	emeans_seed_blocks_update(sb, s->out->centroids + j * s->d, j == 0);
+	for (int64_t t = 0; t < sb->n_touched; t++) {
+		sum_chunk(s, sb->touched[t]);
+		sb->dirty[sb->touched[t]] = 0;
+	}
+	sb->n_touched = 0;
+	return emeans_draw_total(s->ws.draw_sum, emeans_draw_chunks(s->n));
+}
+
+static void init_plus_plus_blocks(run_state *s, emeans_rng *rng) {
+	emeans_seed_blocks sb = seed_blocks(s);
+	emeans_seed_blocks_prepare(&sb);
+	if (sb.stopped || stopping(s)) {
+		s->stopped = 1;
+		return;
+	}
+	copy_row(s, 0, (int64_t)emeans_rng_below(rng, (uint64_t)s->n));
+	double total = seed_blocks_total(s, &sb, 0);
+	for (int64_t j = 1; j < s->k && !stopping(s); j++) {
+		copy_row(s, j, weighted_row(s, rng, total));
+		total = seed_blocks_total(s, &sb, j);
+	}
 }
 
 // k-means++ (Arthur and Vassilvitskii 2007): a uniform first centroid, then each next one drawn with
 // probability proportional to its squared distance from the nearest centroid chosen so far. One pass
-// over the rows per centroid, like a pass of the loop.
+// over the rows per centroid, like a pass of the loop; on points, over the blocks that can change.
 static void init_plus_plus(run_state *s, emeans_rng *rng) {
+	if (s->seed_rows > 0) {
+		init_plus_plus_blocks(s, rng);
+		return;
+	}
 	copy_row(s, 0, (int64_t)emeans_rng_below(rng, (uint64_t)s->n));
 	double total = update_min_dist(s, 0);
 	for (int64_t j = 1; j < s->k && !stopping(s); j++) {
@@ -867,6 +963,20 @@ static int clamp_threads(int threads) {
 	return threads < 1 ? 1 : (threads > EMEANS_MAX_THREADS ? EMEANS_MAX_THREADS : threads);
 }
 
+// Below this k the full pass is faster than ordering the rows into blocks first: on 1M 2-D points on one thread,
+// 0.21 s against 0.28 s at k = 64 and 0.68 s against 0.43 s at k = 256 (VGSML, #38).
+#define SEED_BLOCKS_MIN_K 128
+
+// k-means++ runs on blocks for points (d <= 3) at k >= SEED_BLOCKS_MIN_K when it runs at all; the full pass's
+// nearest array (the triangle-inequality skip, #39) is then not needed.
+static void plan_seed_blocks(run_state *s, const emeans_params *p) {
+	if (p->seeding == EMEANS_SEED_PLUS_PLUS && !p->init && s->d <= 3 && s->k >= SEED_BLOCKS_MIN_K) {
+		s->seed_rows = s->n;
+		s->seed_blocks = emeans_seed_blocks_room(s->n);
+		s->nearest_len = 0;
+	}
+}
+
 static run_state fit_state(const float *x, int64_t n, int64_t d, int64_t k, const emeans_params *p, emeans_output *out,
                            char *err) {
 	return (run_state) {.x = x,
@@ -890,6 +1000,7 @@ int emeans_fit_plan(int64_t n, int64_t d, int64_t k, const emeans_params *p, eme
 	run_state s = fit_state(NULL, n, d, k, p, NULL, err);
 	int rc = prepare(&s, p, err);
 	if (rc == EMEANS_OK) {
+		plan_seed_blocks(&s, p);
 		*recipe = s.recipe;
 		*workspace = workspace_bytes(&s, s.recipe.batch_size);
 		*workspace += !p->init && p->seeding == EMEANS_SEED_PARALLEL ? emeans_seed_bytes(n, d, k, p->threads) : 0;
@@ -907,6 +1018,7 @@ int emeans_fit(const float *x, int64_t n, int64_t d, int64_t k, const emeans_par
 	if (rc != EMEANS_OK) {
 		return rc;
 	}
+	plan_seed_blocks(&s, p);
 	if (workspace_alloc(&s, s.recipe.batch_size, err)) {
 		return EMEANS_OOM;
 	}

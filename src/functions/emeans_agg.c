@@ -22,6 +22,7 @@
 #include "emeans_query.h"
 #include "geo.h"
 #include "seed.h"
+#include "spatial.h"
 #include "vec_io.h"
 
 #include <math.h>
@@ -815,43 +816,33 @@ typedef struct {
 	int32_t *labels;
 	void *query;  // asked every LABEL_CHECK_ROWS rows whether the query was interrupted (emeans_query.h)
 	int *stopped; // per part: set when it stopped for an interrupt (one slot each, so parts write no shared flag)
+	const emeans_kdtree *tree; // geometries: over q, built once and only read by the parts
 } label_job;
 
 // Rows labelled between interrupt checks: CLAUDE.md asks a check of every loop over the rows, and a block of 64 rows
 // against 1,024 centroids on the sphere takes a few milliseconds.
 #define LABEL_CHECK_ROWS 64
 
-// Labels as emeans_assign_point gives them for emeans_agg's centroids: Euclidean on (x, y), in double.
+// Labels as emeans_assign_point gives them for emeans_agg's centroids: the nearest by squared distance in double
+// (emeans_sq_dist_d), the lowest index among equally near ones, found with the kd-tree over the centroids instead
+// of a scan of all k (#38). Planar: on (x, y).
 static void planar_rows(const label_job *job, int64_t lo, int64_t hi) {
 	const agg_state *s = job->s;
 	const double *rows = s->rows;
 	for (int64_t i = lo; i < hi; i++) {
-		double best_d = INFINITY;
-		for (int64_t j = 0; j < s->k; j++) {
-			double dx = rows[2 * i] - job->q[2 * j], dy = rows[2 * i + 1] - job->q[2 * j + 1];
-			double d = dx * dx + dy * dy;
-			if (d < best_d) {
-				best_d = d;
-				job->labels[i] = (int32_t)j + 1;
-			}
-		}
+		job->labels[i] = (int32_t)emeans_kdtree_nearest(job->tree, rows + 2 * i) + 1;
 	}
 }
 
-// The same along the sphere, with the great-circle distance in double, against the centroids' unit vectors.
+// The same along the sphere: on the unit vectors, by chord length, which orders centroids as the great-circle
+// distance does, so no atan2 per pair.
 static void geographic_rows(const label_job *job, int64_t lo, int64_t hi) {
 	const agg_state *s = job->s;
 	const double *rows = s->rows;
 	for (int64_t i = lo; i < hi; i++) {
-		double p[3], best_d = INFINITY;
+		double p[3];
 		emeans_lonlat_to_unit_d(rows[2 * i], rows[2 * i + 1], p);
-		for (int64_t j = 0; j < s->k; j++) {
-			double d = emeans_great_circle_m_d(p, job->q + 3 * j);
-			if (d < best_d) {
-				best_d = d;
-				job->labels[i] = (int32_t)j + 1;
-			}
-		}
+		job->labels[i] = (int32_t)emeans_kdtree_nearest(job->tree, p) + 1;
 	}
 }
 
@@ -923,6 +914,18 @@ static double *unit_centroids(const double *c, int64_t k) {
 	return q;
 }
 
+// The kd-tree over job->q (2 coordinates, or 3 on the sphere), built once, then the parts' lookups in it.
+static int label_with_tree(label_job *job, int parts, char *err) {
+	emeans_kdtree tree;
+	if (emeans_kdtree_build(&tree, job->q, job->s->k, job->s->geographic ? 3 : 2, err)) {
+		return 1;
+	}
+	job->tree = &tree;
+	emeans_parallel_for(label_part, job, parts);
+	emeans_kdtree_free(&tree);
+	return 0;
+}
+
 static int label_points(label_job *job, const layout *l, const float *c, int parts, char *err) {
 	int64_t cols;
 	double *centroids = output_centroids(job->s, l, c, &cols);
@@ -930,7 +933,7 @@ static int label_points(label_job *job, const layout *l, const float *c, int par
 	int rc = !centroids || (job->s->geographic && !q) ? emeans_error(err, "out of memory") : 0;
 	if (rc == 0) {
 		job->q = job->s->geographic ? q : centroids;
-		emeans_parallel_for(label_part, job, parts);
+		rc = label_with_tree(job, parts, err);
 	}
 	free(q);
 	free(centroids);
@@ -954,7 +957,7 @@ static int label_state(const agg_state *s, const layout *l, const float *c, cons
 	if (!stopped) {
 		return emeans_error(err, "out of memory");
 	}
-	label_job job = {s, NULL, NULL, NULL, 0, labels, ctx->query, stopped};
+	label_job job = {s, NULL, NULL, NULL, 0, labels, ctx->query, stopped, NULL};
 	int rc = s->geometry ? label_points(&job, l, c, parts, err) : label_vectors(&job, c, parts, err);
 	if (rc == 0 && any_stopped(stopped, parts)) {
 		rc = emeans_error(err, "interrupted while labelling");
