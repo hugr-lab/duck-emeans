@@ -474,7 +474,7 @@ static void rows_to_matrix(const agg_state *s, const void *rows, int64_t n, void
 	matrix_fill *f = arg;
 	if (s->geometry) {
 		points_to_matrix(s, rows, n, f);
-	} else {
+	} else if (n > 0) { // a state with only combined parts has no own rows: rows is NULL
 		memcpy(f->x, rows, (size_t)(n * s->dim) * sizeof(float));
 	}
 	f->x += n * f->l->dim;
