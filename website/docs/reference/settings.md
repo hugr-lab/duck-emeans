@@ -13,7 +13,7 @@ sidebar_position: 1
 | `emeans_max_work` | `DOUBLE` | 0 | the most work one call may do, in rows × k × d summed over all passes; 0 means no cap |
 | `emeans_gpu` | `VARCHAR` | `'off'` | where `emeans()`, `emeans_spherical()` and `emeans_stream` run their steps: `'off'` on the CPU, `'on'` on the GPU, `'auto'` on the GPU for steps of at least 10⁷ rows × k × d. Only a build with the GPU backend has a GPU; the community build has none |
 | `emeans_agg_seeding` | `VARCHAR` | `'auto'` | how `emeans_agg` and `emeans_cluster_id` choose the initial centroids: `'kmeans++'`, `'kmeans||'` or `'auto'`, by the size of the data. See [below](#initial-centroids) |
-| `emeans_agg_seeding_threshold` | `DOUBLE` | 1073741824 | with `'auto'`, the bytes of a group's vectors (rows × dimensions × 4) from which on it uses k-means\|\| |
+| `emeans_agg_seeding_threshold` | `DOUBLE` | 1073741824 | with `'auto'`, the bytes of a group's vectors (rows × dimensions × 4) from which on it uses k-means\|\|; 0 or more |
 
 ```sql
 SET emeans_threads = 4;

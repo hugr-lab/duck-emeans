@@ -1274,6 +1274,9 @@ static void *moving_alloc(void *ctx, size_t bytes, void **handle, char *err) {
 	return moving_pinned(ctx, b);
 }
 
+// Copies without a pin of the block, as DuckDB's store reads through a pin of its own, so parts may read one block at
+// once. Do not count on ThreadSanitizer to notice parts that pin a shared block instead: the atomic count of calls in
+// moving_fails orders them, which can hide the race. The CHECK in moving_pin is what catches it, when two pins overlap.
 static int moving_read(void *ctx, void *handle, size_t at, size_t bytes, void *dst, char *err) {
 	const moving_block *b = handle;
 	CHECK(at + bytes <= b->bytes, "read past the end of a block");

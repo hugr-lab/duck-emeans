@@ -109,9 +109,13 @@ statement ok
 SET emeans_threads = 1
 
 query I
-SELECT bool_and(m.v = e.v AND m.xy = e.xy) FROM fits_memory m JOIN fits() e ON m.g IS NOT DISTINCT FROM e.g
+SELECT bool_and(m.v = e.v AND m.xy = e.xy AND m.lonlat = e.lonlat)
+FROM fits_memory m JOIN fits() e ON m.g IS NOT DISTINCT FROM e.g
 ----
 true
+
+statement ok
+RESET emeans_threads
 
 statement ok
 SET emeans_agg_seeding = 'random'
@@ -163,6 +167,15 @@ SELECT emeans_cluster_id(v, 64, 1) OVER () FROM wide
 ----
 work limit exceeded: rows x k x d over all passes is 4.915e+06
 
+# From 0 bytes on, every set is large enough.
+statement ok
+SET emeans_agg_seeding_threshold = 0
+
+statement error
+SELECT emeans_agg(v, 64, 1) FROM wide
+----
+work limit exceeded: rows x k x d over all passes is 4.915e+06
+
 # Below 64 clusters it stays k-means++ whatever the threshold: 2 x 100 x 63 x 128 = 1,612,800.
 query I
 SELECT (emeans_agg(v, 63, 1)).n FROM wide
@@ -180,6 +193,27 @@ SELECT (emeans_agg(v, 64, 1)).n FROM wide
 
 statement ok
 RESET emeans_max_work
+
+# A threshold that is no number of bytes is refused, by every method.
+foreach threshold -1 'nan'::DOUBLE
+
+statement ok
+SET emeans_agg_seeding_threshold = {threshold}
+
+statement error
+SELECT emeans_agg(v, 2) FROM squares
+----
+emeans_agg_seeding_threshold must be a number of bytes, 0 or more
+
+statement error
+SELECT emeans_cluster_id(v, 2) OVER () FROM squares
+----
+emeans_agg_seeding_threshold must be a number of bytes, 0 or more
+
+endloop
+
+statement ok
+RESET emeans_agg_seeding_threshold
 
 # emeans() has its own start and does not read it.
 query I

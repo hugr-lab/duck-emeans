@@ -702,13 +702,24 @@ static int fit_external(agg_state *s, const layout *l, const emeans_params *p, e
 	return emeans_fit_external(&source, s->n, l->dim, s->k, p, &store, budget, out, err) != EMEANS_OK;
 }
 
+// The seeding settings, which fit_params reads. The threshold is checked whatever the method is; NaN fails it too.
+static int check_seeding(const emeans_agg_context *c, char *err) {
+	if (c->seeding == EMEANS_AGG_SEEDING_BAD) {
+		return emeans_error(err, "emeans_agg_seeding must be 'auto', 'kmeans++' or 'kmeans||'");
+	}
+	if (!(c->seeding_threshold >= 0)) {
+		return emeans_error(err, "emeans_agg_seeding_threshold must be a number of bytes, 0 or more");
+	}
+	return 0;
+}
+
 // The fit of a state's points: in canonical form and sorted, so the result does not depend on the order
 // rows arrived in. In memory when DuckDB grants what that takes, else with the rows in blocks; the result is the
 // same. s is pinned; on success b holds the centroids in b->c and out describes the run.
 static int fit_model(agg_state *s, const emeans_agg_context *c, const layout *l, fit_buffers *b,
                      emeans_output *out, char *err) {
-	if (c->seeding == EMEANS_AGG_SEEDING_BAD) {
-		return emeans_error(err, "emeans_agg_seeding must be 'auto', 'kmeans++' or 'kmeans||'");
+	if (check_seeding(c, err)) {
+		return 1;
 	}
 	emeans_params p;
 	fit_params(s, c, &p);
