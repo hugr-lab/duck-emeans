@@ -1,0 +1,222 @@
+# name: test/sql/emeans_agg_seeding.test
+# description: the emeans_agg_seeding setting: k-means++, k-means|| or by the size of the data, for emeans_agg and emeans_cluster_id
+# group: [emeans]
+
+require emeans
+
+query I
+SELECT current_setting('emeans_agg_seeding')
+----
+auto
+
+# Two unit squares, corners (0, 0) and (10, 10).
+statement ok
+CREATE TABLE squares AS
+SELECT [(i // 4) * 10 + i % 2, (i // 4) * 10 + (i // 2) % 2]::FLOAT[] AS v, i // 4 AS square FROM range(8) t(i)
+
+# The work limit shows which one ran. One epoch of 8 points x k 2 x d 2 is 32 units; k-means++ counts one pass more, 64
+# together, and k-means|| its 5 rounds, 32 x 6 = 192. So few points get k-means++ from 'auto'.
+statement ok
+SET emeans_max_work = 64
+
+foreach seeding auto kmeans++ KMEANS++
+
+statement ok
+SET emeans_agg_seeding = '{seeding}'
+
+query I
+SELECT (emeans_agg(v, 2, 1)).n FROM squares
+----
+8
+
+query I
+SELECT count(id) FROM (SELECT emeans_cluster_id(v, 2, 1) OVER () AS id FROM squares)
+----
+8
+
+endloop
+
+statement ok
+SET emeans_agg_seeding = 'kmeans||'
+
+statement error
+SELECT emeans_agg(v, 2, 1) FROM squares
+----
+work limit exceeded: rows x k x d over all passes is 192
+
+statement error
+SELECT emeans_cluster_id(v, 2, 1) OVER () FROM squares
+----
+work limit exceeded: rows x k x d over all passes is 192
+
+statement ok
+SET emeans_max_work = 192
+
+# Each square is a cluster. The far square's points have over 95% of the weight (squared distances 162 to 242, four of
+# them, against at most 1 + 1 + 2), and each joins the candidates with probability at least 2 x 162 / 972 = 1/3 per round,
+# so after five rounds both squares have candidates; k-means++ over them starts one cluster in each, or nearly always so:
+# hence several seeds, of which most must separate them.
+query I
+SELECT count(*) >= 15 FROM (
+	SELECT seed, (SELECT emeans_agg(v, 2, 1, seed) FROM squares) AS r FROM range(20) t(seed)
+) WHERE list_sort(r.centroids) = [[0.5, 0.5], [10.5, 10.5]]
+----
+true
+
+statement ok
+RESET emeans_max_work
+
+# The fit from disk and the one in memory draw the same seeds: vectors, planar and geographic points, and window
+# partitions.
+statement ok
+CREATE TABLE pts AS
+SELECT i, i % 3 AS g, [(i * 7919) % 1009, (i * 104729) % 997, i % 97, -(i % 13), i % 2]::DOUBLE[] AS v,
+       ('POINT(' || (674000 + (i * 7919) % 1009) || ' ' || (6580000 + (i * 104729) % 997) || ')')::GEOMETRY AS xy,
+       ('POINT(' || ((i * 7919) % 360 - 180) || ' ' || ((i * 104729) % 170 - 85) || ')')::GEOMETRY('OGC:CRS84') AS lonlat
+FROM range(30000) t(i)
+
+statement ok
+CREATE MACRO fits() AS TABLE
+SELECT g, emeans_agg(v, 12, 1.5, 3) AS v, emeans_agg(xy, 12, 1.5, 3) AS xy, emeans_agg(lonlat, 12, 1.5, 3) AS lonlat
+FROM pts GROUP BY ROLLUP (g)
+
+statement ok
+CREATE TABLE fits_memory AS FROM fits()
+
+statement ok
+CREATE TABLE ids_memory AS SELECT i, emeans_cluster_id(v, 5, 2) OVER (PARTITION BY g) AS id FROM pts
+
+statement ok
+SET debug_force_external = true
+
+query II
+SELECT count(*), count(*) FILTER (WHERE m.v = e.v AND m.xy = e.xy AND m.lonlat = e.lonlat)
+FROM fits_memory m JOIN fits() e ON m.g IS NOT DISTINCT FROM e.g
+----
+4	4
+
+query II
+SELECT count(*), count(*) FILTER (WHERE m.id = e.id)
+FROM ids_memory m JOIN (SELECT i, emeans_cluster_id(v, 5, 2) OVER (PARTITION BY g) AS id FROM pts) e USING (i)
+----
+30000	30000
+
+statement ok
+RESET debug_force_external
+
+# Any number of threads gives the same result.
+statement ok
+SET emeans_threads = 1
+
+query I
+SELECT bool_and(m.v = e.v AND m.xy = e.xy AND m.lonlat = e.lonlat)
+FROM fits_memory m JOIN fits() e ON m.g IS NOT DISTINCT FROM e.g
+----
+true
+
+statement ok
+RESET emeans_threads
+
+statement ok
+SET emeans_agg_seeding = 'random'
+
+statement error
+SELECT emeans_agg(v, 2) FROM squares
+----
+emeans_agg_seeding must be 'auto', 'kmeans++' or 'kmeans||'
+
+statement error
+SELECT emeans_cluster_id(v, 2) OVER () FROM squares
+----
+emeans_agg_seeding must be 'auto', 'kmeans++' or 'kmeans||'
+
+# 'auto' compares the vectors' size with the threshold: 100 x 128 x 4 = 51,200 bytes. One epoch is 100 x k 64 x d 128 =
+# 819,200 units of work, 1,638,400 with k-means++ and 4,915,200 with k-means||.
+statement ok
+SET emeans_agg_seeding = 'auto'
+
+query I
+SELECT current_setting('emeans_agg_seeding_threshold') = 1024 * 1024 * 1024
+----
+true
+
+statement ok
+CREATE TABLE wide AS SELECT list_transform(range(128), lambda j: (i * (j + 7)) % 101)::FLOAT[] AS v FROM range(100) t(i)
+
+statement ok
+SET emeans_max_work = 1638400
+
+statement ok
+SET emeans_agg_seeding_threshold = 51201
+
+query I
+SELECT (emeans_agg(v, 64, 1)).n FROM wide
+----
+100
+
+statement ok
+SET emeans_agg_seeding_threshold = 51200
+
+statement error
+SELECT emeans_agg(v, 64, 1) FROM wide
+----
+work limit exceeded: rows x k x d over all passes is 4.915e+06
+
+statement error
+SELECT emeans_cluster_id(v, 64, 1) OVER () FROM wide
+----
+work limit exceeded: rows x k x d over all passes is 4.915e+06
+
+# From 0 bytes on, every set is large enough.
+statement ok
+SET emeans_agg_seeding_threshold = 0
+
+statement error
+SELECT emeans_agg(v, 64, 1) FROM wide
+----
+work limit exceeded: rows x k x d over all passes is 4.915e+06
+
+# Below 64 clusters it stays k-means++ whatever the threshold: 2 x 100 x 63 x 128 = 1,612,800.
+query I
+SELECT (emeans_agg(v, 63, 1)).n FROM wide
+----
+100
+
+# A method named outright does not look at it.
+statement ok
+SET emeans_agg_seeding = 'kmeans++'
+
+query I
+SELECT (emeans_agg(v, 64, 1)).n FROM wide
+----
+100
+
+statement ok
+RESET emeans_max_work
+
+# A threshold that is no number of bytes is refused, by every method.
+foreach threshold -1 'nan'::DOUBLE
+
+statement ok
+SET emeans_agg_seeding_threshold = {threshold}
+
+statement error
+SELECT emeans_agg(v, 2) FROM squares
+----
+emeans_agg_seeding_threshold must be a number of bytes, 0 or more
+
+statement error
+SELECT emeans_cluster_id(v, 2) OVER () FROM squares
+----
+emeans_agg_seeding_threshold must be a number of bytes, 0 or more
+
+endloop
+
+statement ok
+RESET emeans_agg_seeding_threshold
+
+# emeans() has its own start and does not read it.
+query I
+SELECT len((emeans([[0, 0], [10, 10]], 2)).labels)
+----
+2

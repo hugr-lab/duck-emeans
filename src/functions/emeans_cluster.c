@@ -19,6 +19,7 @@
 #include "emeans.h"
 #include "emeans_functions.h"
 #include "emeans_gpu.h"
+#include "seed.h"
 #include "emeans_query.h"
 #include "vec_io.h"
 
@@ -31,6 +32,8 @@
 #define MAX_WORK_DEFAULT 0.0
 #define THREADS_SETTING "emeans_threads"
 #define GPU_SETTING "emeans_gpu"
+#define SEEDING_SETTING "emeans_agg_seeding"
+#define SEEDING_THRESHOLD_SETTING "emeans_agg_seeding_threshold"
 #define N_FIELDS 6
 
 enum { ROW_OK = 0, ROW_NULL = 1, ROW_ERROR = 2 };
@@ -64,7 +67,16 @@ bool emeans_register_settings(duckdb_connection connection, emeans_mem *mem) {
 	                       "The result does not depend on it.") &&
 	       register_option(connection, GPU_SETTING, DUCKDB_TYPE_VARCHAR, duckdb_create_varchar("off"),
 	                       "Where emeans(), emeans_spherical() and emeans_stream() run their steps: 'off' (the CPU), "
-	                       "'on' (the GPU, in a build with one) or 'auto' (the GPU for large steps).");
+	                       "'on' (the GPU, in a build with one) or 'auto' (the GPU for large steps).") &&
+	       register_option(connection, SEEDING_SETTING, DUCKDB_TYPE_VARCHAR, duckdb_create_varchar("auto"),
+	                       "How emeans_agg() and emeans_cluster_id() choose the initial centroids: 'kmeans++', "
+	                       "'kmeans||' (few passes over the rows, for data on disk) or 'auto' (by the size of the data). "
+	                       "The result depends on it.") &&
+	       register_option(connection, SEEDING_THRESHOLD_SETTING, DUCKDB_TYPE_DOUBLE,
+	                       duckdb_create_double(EMEANS_SEED_PARALLEL_MIN_BYTES),
+	                       "With emeans_agg_seeding = 'auto', the bytes of a group's vectors as float32 (rows x "
+	                       "dimensions x 4) from which on they start from k-means||, given at least 128 dimensions and "
+	                       "64 clusters. The result depends on it.");
 }
 
 static void *copy_settings(void *data) {
@@ -98,18 +110,21 @@ static bool is_word(const char *text, const char *word) {
 	return *text == '\0' && *word == '\0';
 }
 
-// emeans_gpu as EMEANS_GPU_*, case-insensitive; off when it is not set or there is no context.
-static int gpu_mode(duckdb_client_context context) {
+#define N_WORDS 3
+
+// A setting's value as its place among the words, case-insensitive: the first when it is not set or there is no
+// context, N_WORDS when it is none of them.
+static int setting_word(duckdb_client_context context, const char *name, const char *const words[N_WORDS]) {
 	duckdb_config_option_scope scope;
-	duckdb_value value = context ? duckdb_client_context_get_config_option(context, GPU_SETTING, &scope) : NULL;
+	duckdb_value value = context ? duckdb_client_context_get_config_option(context, name, &scope) : NULL;
 	char *text = value ? duckdb_get_varchar(value) : NULL;
-	int mode = !text || is_word(text, "off") ? EMEANS_GPU_OFF
-	           : is_word(text, "on")         ? EMEANS_GPU_ON
-	           : is_word(text, "auto")       ? EMEANS_GPU_AUTO
-	                                         : EMEANS_GPU_BAD;
+	int at = 0;
+	while (text && at < N_WORDS && !is_word(text, words[at])) {
+		at++;
+	}
 	duckdb_free(text);
 	duckdb_destroy_value(&value);
-	return mode;
+	return at;
 }
 
 int emeans_settings_gpu(const emeans_settings *s, emeans_params *p, char *err) {
@@ -128,7 +143,11 @@ int emeans_settings_gpu(const emeans_settings *s, emeans_params *p, char *err) {
 void emeans_settings_read(duckdb_client_context context, emeans_settings *s) {
 	s->max_work = setting_double(context, MAX_WORK_SETTING, MAX_WORK_DEFAULT);
 	s->threads = thread_count(context);
-	s->gpu = gpu_mode(context);
+	static const char *const gpu[N_WORDS] = {"off", "on", "auto"}; // in the order of EMEANS_GPU_*
+	static const char *const seeding[N_WORDS] = {"auto", "kmeans++", "kmeans||"}; // ... of EMEANS_AGG_SEEDING_*
+	s->gpu = setting_word(context, GPU_SETTING, gpu);
+	s->seeding = setting_word(context, SEEDING_SETTING, seeding);
+	s->seeding_threshold = setting_double(context, SEEDING_THRESHOLD_SETTING, EMEANS_SEED_PARALLEL_MIN_BYTES);
 	s->query = emeans_query_context(context);
 }
 

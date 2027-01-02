@@ -5,6 +5,7 @@
 #include "external.h"
 #include "parallel.h"
 #include "rng.h"
+#include "seed.h"
 #include "spatial.h"
 
 #include <math.h>
@@ -36,7 +37,7 @@ typedef struct {
 	int64_t *count;       // n_j of the current batch, k
 	int64_t *pass_count;  // counts of the closing pass, k
 	int64_t *perm;        // the pass permutation, n; streaming: 0, 1, ..., B - 1
-	double *min_dist;     // k-means++: each row's squared distance to the nearest chosen centroid, n
+	double *min_dist;     // seeding: each row's squared distance to the nearest chosen centroid, n
 	double *draw_sum;     // k-means++: the sum of min_dist over each chunk of EMEANS_DRAW_ROWS rows
 	double *seed_gap;     // k-means++: squared distance from the newest centroid to each chosen before it, k
 	int64_t *seed_order;  // k-means++ on points: the rows in kd order, n (min_dist stays by row)
@@ -48,7 +49,7 @@ typedef struct {
 	float *rows;          // streaming: the rows of the batch being filled, B x d
 	donor_key *keys;      // k
 	int32_t *batch_label; // B
-	int32_t *nearest;     // k-means++: the chosen centroid each row is nearest to, n
+	int32_t *nearest;     // seeding: the chosen centroid (or candidate) each row is nearest to, n
 	int32_t *targets;     // dead clusters at a revival, k
 	float *unit;          // spherical: the centroid directions, k x d
 	float *scratch;       // the kernel's scratch, one block per part of a batch (batch_parts), not per thread
@@ -64,7 +65,7 @@ typedef struct {
 	int64_t scratch_floats; // per part of a batch
 	int64_t perm_len;       // rows in ws.perm: n, or B when streaming
 	int64_t min_len;        // rows in ws.min_dist: n, or 0 when streaming
-	int64_t nearest_len;    // rows in ws.nearest: n with k-means++ seeding, else 0
+	int64_t nearest_len;    // rows in ws.nearest: n when seeding (k-means++ on blocks: 0), else 0
 	int64_t seed_rows;      // rows in ws.seed_order: n for k-means++ on points (d <= 3), else 0
 	int64_t seed_blocks;    // room for blocks in the seed_* arrays (0 when seed_rows is 0)
 	int64_t row_floats;     // floats in ws.rows: 0, or B x d when streaming
@@ -108,7 +109,7 @@ void emeans_default_params(emeans_params *p) {
 	p->alpha0 = 0;
 	p->unused_threshold = -1;
 	p->init = NULL;
-	p->kmeans_plus_plus = 0;
+	p->seeding = EMEANS_SEED_RANDOM;
 	p->max_work = 0;
 	p->spherical = 0;
 	p->threads = 1;
@@ -161,8 +162,16 @@ static int check_input(const run_state *s, const emeans_params *p, char *err) {
 	return EMEANS_OK;
 }
 
+// Passes of n x k x d work that choosing the centroids takes.
+static double seeding_passes(const emeans_params *p) {
+	if (p->init || p->seeding == EMEANS_SEED_RANDOM) {
+		return 0;
+	}
+	return p->seeding == EMEANS_SEED_PARALLEL ? EMEANS_SEED_ROUNDS : 1;
+}
+
 static int check_budget(const run_state *s, const emeans_params *p, char *err) {
-	double rows = emeans_total_rows(s->n, p->nepochs) + (p->kmeans_plus_plus && !p->init ? (double)s->n : 0.0);
+	double rows = emeans_total_rows(s->n, p->nepochs) + seeding_passes(p) * (double)s->n;
 	double work = rows * (double)s->k * (double)s->d;
 	if (p->max_work > 0 && work > p->max_work) {
 		snprintf(err, EMEANS_ERR_LEN, "work limit exceeded: rows x k x d over all passes is %.4g, the limit %.4g",
@@ -319,17 +328,8 @@ static int batch_parts(const run_state *s, int64_t count) {
 	return parts_for(s, (double)count * (double)s->k * (double)s->d);
 }
 
-// fn on `parts` parts: on the caller's scheduler when it gave one, else on threads of our own; one part runs
-// here.
 static void run_parts(const run_state *s, emeans_task_fn fn, void *arg, int parts) {
-	const emeans_params *p = s->params;
-	if (parts > 1 && p->parallel) {
-		p->parallel(p->parallel_ctx, fn, arg, parts);
-	} else if (parts > 1) {
-		emeans_parallel_for(fn, arg, parts);
-	} else {
-		fn(arg, 0, 1);
-	}
+	emeans_run_parts(s->params, fn, arg, parts);
 }
 
 static void assign_batch(run_state *s, const int64_t *rows, int64_t count) {
@@ -853,14 +853,34 @@ static void init_plus_plus(run_state *s, emeans_rng *rng) {
 	}
 }
 
+static const float *rows_in_place(void *ctx, int64_t lo, int64_t count, float *buf, char *err) {
+	const run_state *s = ctx;
+	(void)count;
+	(void)buf;
+	(void)err;
+	return s->x + lo * s->d;
+}
+
+// k-means|| (seed.c).
+static void init_parallel(run_state *s) {
+	emeans_seed_input in = {s->n, s->d, s->k, s->params, s->ws.min_dist, s->ws.nearest, rows_in_place, s};
+	int rc = emeans_seed_parallel(&in, s->out->centroids, s->err);
+	s->stopped = rc == EMEANS_INTERRUPTED;
+	backend_rc(s, rc); // ends the run, whatever the reason
+}
+
 static void init_centroids(run_state *s, const emeans_params *p) {
 	if (p->init) {
 		memcpy(s->out->centroids, p->init, (size_t)(s->k * s->d) * sizeof(float));
 		return;
 	}
+	if (p->seeding == EMEANS_SEED_PARALLEL) {
+		init_parallel(s);
+		return;
+	}
 	emeans_rng rng;
 	emeans_rng_seed(&rng, s->seed, INIT_STREAM);
-	if (p->kmeans_plus_plus) {
+	if (p->seeding == EMEANS_SEED_PLUS_PLUS) {
 		init_plus_plus(s, &rng);
 		return;
 	}
@@ -916,6 +936,9 @@ static void run_passes(run_state *s, const emeans_params *p) {
 
 static void run(run_state *s, const emeans_params *p) {
 	init_centroids(s, p);
+	if (s->failed) { // there are no centroids
+		return;
+	}
 	init_state(s);
 	backend_rc(s, backend_begin(s));
 	if (!s->failed) {
@@ -947,7 +970,7 @@ static int clamp_threads(int threads) {
 // k-means++ runs on blocks for points (d <= 3) at k >= SEED_BLOCKS_MIN_K when it runs at all; the full pass's
 // nearest array (the triangle-inequality skip, #39) is then not needed.
 static void plan_seed_blocks(run_state *s, const emeans_params *p) {
-	if (p->kmeans_plus_plus && !p->init && s->d <= 3 && s->k >= SEED_BLOCKS_MIN_K) {
+	if (p->seeding == EMEANS_SEED_PLUS_PLUS && !p->init && s->d <= 3 && s->k >= SEED_BLOCKS_MIN_K) {
 		s->seed_rows = s->n;
 		s->seed_blocks = emeans_seed_blocks_room(s->n);
 		s->nearest_len = 0;
@@ -966,7 +989,7 @@ static run_state fit_state(const float *x, int64_t n, int64_t d, int64_t k, cons
 	                    .scratch_floats = emeans_kernel_scratch(d),
 	                    .perm_len = n,
 	                    .min_len = n,
-	                    .nearest_len = p->kmeans_plus_plus && !p->init ? n : 0,
+	                    .nearest_len = seeding_passes(p) > 0 ? n : 0,
 	                    .params = p,
 	                    .out = out,
 	                    .err = err};
@@ -980,6 +1003,7 @@ int emeans_fit_plan(int64_t n, int64_t d, int64_t k, const emeans_params *p, eme
 		plan_seed_blocks(&s, p);
 		*recipe = s.recipe;
 		*workspace = workspace_bytes(&s, s.recipe.batch_size);
+		*workspace += !p->init && p->seeding == EMEANS_SEED_PARALLEL ? emeans_seed_bytes(n, d, k, p->threads) : 0;
 	}
 	return rc;
 }

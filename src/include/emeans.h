@@ -80,6 +80,13 @@ typedef struct {
 // The built-in backend: the blocked kernel (assign.h) on params.threads threads, sums in double.
 const emeans_backend *emeans_cpu_backend(void);
 
+// How a fit without given centroids chooses the initial ones.
+typedef enum {
+	EMEANS_SEED_RANDOM = 0, // k distinct rows at random, as the reference does
+	EMEANS_SEED_PLUS_PLUS,  // k-means++: up to one pass over the rows per centroid
+	EMEANS_SEED_PARALLEL    // k-means||: a few passes, which pays for many vectors (seed.h, emeans_choose_seeding)
+} emeans_seed_method;
+
 typedef struct {
 	double nepochs;          // passes over the data, fractional allowed (default 5)
 	uint32_t seed;           // initial centroids, pass permutations and donor sampling (default 1234)
@@ -88,18 +95,18 @@ typedef struct {
 	double alpha0;           // > 0 overrides the step law
 	double unused_threshold; // tau for revival; < 0 (default) means 0.1 above d = 2 and 0 (off) otherwise
 	const float *init;       // k x d initial centroids, or NULL (default) to choose them from the rows
-	int kmeans_plus_plus;    // choose them by k-means++ seeding rather than at random (default 0)
+	emeans_seed_method seeding; // how to choose them (default EMEANS_SEED_RANDOM)
 	double max_work;         // limit on rows x k x d summed over all passes; 0 (default) = none
 	int spherical;           // assign by the largest inner product with the centroid directions (default 0)
 	int threads;             // threads for a large batch's assignment, sums and centroid updates, and for
-	                         // k-means++ seeding (default 1); the result does not depend on it
+	                         // seeding other than at random (default 1); the result does not depend on it
 	int constant_step;       // alpha0 at every step instead of the cosine schedule (default 0). With
 	                         // batch_size = n, alpha0 = 1 and unused_threshold = 0 the run is Lloyd's k-means.
 	emeans_frame_fn on_frame; // called before the first step, every frame_every steps, and after closing
 	void *frame_ctx;
 	int64_t frame_every;     // 0 (default): only the first and the final frame
 	emeans_allocator allocator; // the workspace's; zeroed (default) for calloc
-	int (*interrupted)(void *ctx); // asked once per step and per k-means++ centroid; non-zero stops the
+	int (*interrupted)(void *ctx); // asked once per step and per seeded centroid; non-zero stops the
 	void *interrupt_ctx;           // fit with EMEANS_INTERRUPTED. NULL (default): never
 	// Runs fn(arg, part, parts) exactly once for every part (a part's effect may not be repeatable) and
 	// returns when all have finished, as emeans_parallel_for does; for a caller with its own threads (the
@@ -135,7 +142,7 @@ int emeans_fit(const float *x, int64_t n, int64_t d, int64_t k, const emeans_par
 typedef struct emeans_stream emeans_stream;
 
 // Begins a stream over n rows of dimension d. p->init must hold the k x d start (the stream cannot draw it
-// from rows it has not seen); p->kmeans_plus_plus is ignored. out->centroids (k x d) and out->obj
+// from rows it has not seen); p->seeding is ignored. out->centroids (k x d) and out->obj
 // (emeans_n_passes(n, nepochs)) are the caller's and must live until emeans_stream_finish; out->labels is
 // not used. p is copied. Returns EMEANS_OK with *stream set, or an EMEANS_* code with a message in err.
 int emeans_stream_begin(int64_t n, int64_t d, int64_t k, const emeans_params *p, emeans_output *out,

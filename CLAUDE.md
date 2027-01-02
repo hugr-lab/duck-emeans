@@ -57,6 +57,9 @@ Use `rtk` as a command prefix in this environment (see the user's global instruc
   its window hash group when it starts (at least 1): fewer threads at once, not a bound. On macOS the kernel uses Accelerate's
   `cblas_sgemm` (`EMEANS_USE_ACCELERATE`, set by CMake and the Makefile); `use_blas = 0` forces the
   portable loop, so the tests cover both.
+- `src/core/seed.c` (`seed.h`): k-means|| seeding, one code for `emeans_fit` and `emeans_fit_external`, and
+  `emeans_choose_seeding`, which picks it or k-means++ for `emeans_agg` from n, d, k and the settings (`emeans_agg_seeding`,
+  `emeans_agg_seeding_threshold`): the choice must not depend on memory or threads, or the result would.
 - `src/core/spatial.c`: for points (d <= 3), the kd order, the exact kd-tree nearest centroid that labels
   `emeans_agg`/`emeans_cluster_id` rows (in parts, as the labels' threads split them), and `emeans_seed_blocks`,
   k-means++ over blocks of rows with bounding boxes, used for d <= 3 at k >= 128 (`SEED_BLOCKS_MIN_K`; below it the
@@ -136,7 +139,7 @@ Which text to update and when (docs site, changelog, the page on hugr-lab.com/ex
   paths.
 - No mutable global or static state in src/: calls run concurrently on DuckDB's threads.
 - Long fits must stay interruptible: `emeans_fit` asks `params.interrupted` once per step and per
-  k-means++ centroid. The SQL functions pass `emeans_query_interrupted` with the query captured at bind
+  seeded centroid. The SQL functions pass `emeans_query_interrupted` with the query captured at bind
   (`emeans_query.h`); a new loop over the rows needs a check too. `emeans_max_work` (default 0, none)
   caps the work up front.
 - Expected values in tests must be derived from the model, not copied from output. Carry the arithmetic

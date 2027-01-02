@@ -14,10 +14,10 @@
   centroid can change: the rows are put in kd order in blocks of 64 with bounding boxes, and each row's distance to
   its nearest seed is exactly what the full pass gave. Below k = 128 the full pass is kept.
 - k-means++ draws walk the rows in chunks of 64: the total weight is the chunks' sums added in order, so a fit
-  recomputes only the sums of chunks whose rows changed, and no step runs over all rows on one thread. Every
-  k-means++ start therefore picks other start centroids than 0.1.1 did for the same seed (with the same
-  distribution); results stay the same for the same seed on any thread count, and `emeans_agg` gives the same
-  result when it works from disk as in memory. `emeans_agg` over 1M planar points, one pass: at k = 4096 8.4 s with the
+  recomputes only the sums of chunks whose rows changed, and no step runs over all rows on one thread. The start
+  centroids stay the same for the same seed, except where a draw falls so close to the boundary between two rows that
+  the rounding of the sums decides it. They do not depend on the thread count, nor on whether `emeans_agg` works from
+  disk or in memory. `emeans_agg` over 1M planar points, one pass: at k = 4096 8.4 s with the
   full pass in row order (as on main before this change), 1.35 s now (4.1 s for the full pass alone); at k = 1024
   2.7 s and 1.17 s.
 - Fixed memory that stayed allocated until the database closed when `emeans_agg` failed over a moving window frame
@@ -28,7 +28,7 @@
   `ST_ClusterKMeans`. Geographic CRSs are clustered on the sphere (antimeridian and poles included) with
   distances in metres; planar ones keep full precision in projected coordinates; results do not depend
   on row order or thread count.
-- `emeans_agg` starts from k-means++ seeds (`kmeans_plus_plus` in the core): on 2-D maps a random start
+- `emeans_agg` starts from k-means++ seeds (`seeding` in the core): on 2-D maps a random start
   left clusters up to 25% worse than PostGIS's `ST_ClusterKMeans`; with k-means++ they are within 3%.
   `emeans()` keeps the reference's random start.
 - `emeans_trace()`: a run of e-means or Lloyd recorded as frames of centroids with train and held-out test
@@ -40,6 +40,11 @@
 - Threads: a large batch's assignment is split across up to `emeans_threads` threads (default: DuckDB's
   `threads` setting), with identical results on any number. POSIX threads, Win32 threads, and one thread
   in WASM.
+- `emeans_agg` and `emeans_cluster_id` choose the initial centroids of large sets of vectors (at least 128 dimensions,
+  64 clusters and 2^28 values, 1 GB as float32) by k-means||, in about six passes over the rows instead of up to one
+  per cluster. **Their results for such sets change**, for the same seed too; points and smaller sets keep theirs.
+  `emeans_max_work` counts five passes for it, one for k-means++. The settings `emeans_agg_seeding` (`'auto'`, `'kmeans++'`,
+  `'kmeans||'`) and `emeans_agg_seeding_threshold` (bytes, 1 GB) change the choice.
 - `emeans_agg` works from disk when a fit does not get the memory it needs, as DuckDB's sorts and joins do (`memory_limit`,
   `operator_memory_limit`, `temp_directory`), with the same result: a million 128-d vectors, 512 MB, under a 200 MB
   limit. Before, it failed with an out-of-memory error.

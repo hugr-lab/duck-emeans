@@ -10,6 +10,7 @@
 #include "parallel.h"
 #include "recipe.h"
 #include "rng.h"
+#include "seed.h"
 #include "spatial.h"
 
 #include <math.h>
@@ -823,7 +824,7 @@ static void test_kmeans_plus_plus(void) {
 	x[19] = 0;
 	emeans_params p;
 	emeans_default_params(&p);
-	p.kmeans_plus_plus = 1;
+	p.seeding = EMEANS_SEED_PLUS_PLUS;
 	p.nepochs = 1;
 	p.batch_size = 10;
 	p.alpha0 = 1;
@@ -888,7 +889,7 @@ static void test_kmeans_plus_plus_threads(void) {
 	make_blobs(x, N, D);
 	emeans_params p;
 	emeans_default_params(&p);
-	p.kmeans_plus_plus = 1;
+	p.seeding = EMEANS_SEED_PLUS_PLUS;
 	p.nepochs = 1;
 	static fit_result one, four;
 	CHECK(fit(x, N, D, K, &p, &one) == EMEANS_OK, "%s", one.err);
@@ -896,6 +897,72 @@ static void test_kmeans_plus_plus_threads(void) {
 	CHECK(fit(x, N, D, K, &p, &four) == EMEANS_OK, "%s", four.err);
 	CHECK(memcmp(one.centroids, four.centroids, K * D * sizeof(float)) == 0, "centroids differ on 4 threads");
 	CHECK(memcmp(one.obj, four.obj, (size_t)one.out.recipe.n_passes * sizeof(double)) == 0, "objective differs");
+	free(x);
+}
+
+// k-means|| on the rows of test_kmeans_plus_plus. The far point has over 99% of the weight seen from a row near 0, and a
+// row joins with probability k = 2 times its share, so it joins in the first round unless it is the first candidate. In
+// that case each of the 9 rows near 0 joins with probability 2/9 per round, and rounds go on until there are 2
+// candidates: none joins in 20 rounds with probability (7/9)^180, below 1e-19. So k-means++ over the candidates starts
+// from both groups, or draws the other one with over 99.9%, as there.
+static void test_seed_parallel(void) {
+	float x[20] = {0};
+	for (int i = 0; i < 9; i++) {
+		x[2 * i] = 0.1f * (float)i;
+	}
+	x[18] = 100;
+	emeans_params p;
+	emeans_default_params(&p);
+	p.seeding = EMEANS_SEED_PARALLEL;
+	p.nepochs = 1;
+	p.batch_size = 10;
+	p.alpha0 = 1;
+	int separated = 0;
+	fit_result r;
+	for (uint32_t seed = 0; seed < 20; seed++) {
+		p.seed = seed;
+		CHECK(fit(x, 10, 2, 2, &p, &r) == EMEANS_OK, "%s", r.err);
+		float lo = fminf(r.centroids[0], r.centroids[2]), hi = fmaxf(r.centroids[0], r.centroids[2]);
+		separated += fabsf(lo - 0.4f) < 1e-5f && hi == 100.0f;
+	}
+	CHECK(separated == 20, "k-means|| separated the far point for %d of 20 seeds", separated);
+	// Every row a seed: n = k = 10 distinct rows in batches of all rows, so the objective is 0.
+	CHECK(fit(x, 10, 2, 10, &p, &r) == EMEANS_OK && r.obj[0] == 0, "k = n: objective %g, %s", r.obj[0], r.err);
+	// Identical rows: the sum of the distances is 0 after the first candidate, and the others are drawn uniformly.
+	float same[8] = {5, 5, 5, 5, 5, 5, 5, 5};
+	CHECK(fit(same, 4, 2, 3, &p, &r) == EMEANS_OK && r.centroids[0] == 5 && r.centroids[4] == 5, "identical rows");
+	// The work limit counts its 5 rounds: 10 rows x k 2 x d 2 = 40 for each, and 40 for the pass.
+	p.max_work = 239;
+	CHECK(fit(x, 10, 2, 2, &p, &r) == EMEANS_BUDGET_EXCEEDED, "the limit counts the rounds");
+	p.max_work = 240;
+	CHECK(fit(x, 10, 2, 2, &p, &r) == EMEANS_OK, "%s", r.err);
+}
+
+// The method depends on the sizes alone: k-means|| from the given bytes (by default 2^30, 2097152 x 128 x 4), d = 128
+// and k = 64 on.
+static void test_choose_seeding(void) {
+	CHECK(emeans_choose_seeding(2097152, 128, 64, EMEANS_SEED_PARALLEL_MIN_BYTES) == EMEANS_SEED_PARALLEL, "all three reached");
+	CHECK(emeans_choose_seeding(2097151, 128, 64, EMEANS_SEED_PARALLEL_MIN_BYTES) == EMEANS_SEED_PLUS_PLUS, "one row less");
+	CHECK(emeans_choose_seeding(1000000000, 127, 64, 0) == EMEANS_SEED_PLUS_PLUS, "fewer dimensions");
+	CHECK(emeans_choose_seeding(1000000000, 128, 63, 0) == EMEANS_SEED_PLUS_PLUS, "fewer clusters");
+}
+
+// The same seeds on 1 and 4 threads: a round of 8000 rows x about 20 candidates x d 100 is
+// about 16e6, up to 4 parts of 4e6.
+static void test_seed_parallel_threads(void) {
+	enum { N = 8000, D = 100, K = 20 };
+	float *x = malloc((size_t)N * D * sizeof(float));
+	make_blobs(x, N, D);
+	emeans_params p;
+	emeans_default_params(&p);
+	p.seeding = EMEANS_SEED_PARALLEL;
+	p.nepochs = 1;
+	static fit_result one, four;
+	CHECK(fit(x, N, D, K, &p, &one) == EMEANS_OK, "%s", one.err);
+	p.threads = 4;
+	CHECK(fit(x, N, D, K, &p, &four) == EMEANS_OK, "%s", four.err);
+	CHECK(memcmp(one.centroids, four.centroids, K * D * sizeof(float)) == 0 && one.obj[0] == four.obj[0],
+	      "differs on 4 threads");
 	free(x);
 }
 
@@ -1147,7 +1214,7 @@ static void test_seed_blocks_interrupted(void) {
 	// holds 8,192 labels), so the order completes and the boxes stop at block 0.
 	emeans_params p;
 	emeans_default_params(&p);
-	p.kmeans_plus_plus = 1;
+	p.seeding = EMEANS_SEED_PLUS_PLUS;
 	p.nepochs = 1;
 	p.interrupted = always;
 	static fit_result r;
@@ -1174,7 +1241,7 @@ static void test_kmeans_plus_plus_blocks(void) {
 	qsort(cx, N, 2 * sizeof(float), cmp_float2);
 	emeans_params p;
 	emeans_default_params(&p);
-	p.kmeans_plus_plus = 1;
+	p.seeding = EMEANS_SEED_PLUS_PLUS;
 	p.nepochs = 1;
 	p.batch_size = N;
 	p.alpha0 = 1;
@@ -1219,7 +1286,7 @@ static void test_kmeans_plus_plus_wide(void) {
 	x[36] = 100;
 	emeans_params p;
 	emeans_default_params(&p);
-	p.kmeans_plus_plus = 1;
+	p.seeding = EMEANS_SEED_PLUS_PLUS;
 	p.nepochs = 1;
 	p.batch_size = 10;
 	p.alpha0 = 1;
@@ -1299,7 +1366,7 @@ static void test_fit_interrupted(void) {
 	make_blobs(x, N, D);
 	emeans_params p;
 	emeans_default_params(&p);
-	p.kmeans_plus_plus = 1;
+	p.seeding = EMEANS_SEED_PLUS_PLUS;
 	counting_allocator a = {0, 0, 0};
 	p.allocator = (emeans_allocator) {counting_alloc, counting_release, &a};
 	fit_result r;
@@ -1465,6 +1532,38 @@ static void test_stream_interrupted(void) {
 	CHECK(c.calls == 2, "%d asks", c.calls);
 }
 
+// Every allocation fails in turn, and every ask of interrupted() stops the fit.
+static void test_seed_parallel_failures(void) {
+	enum { N = 300, D = 4, K = 3 };
+	float x[N * D];
+	make_blobs(x, N, D);
+	emeans_params p;
+	emeans_default_params(&p);
+	p.seeding = EMEANS_SEED_PARALLEL;
+	fit_result r;
+	int oom = 0;
+	for (int rc = EMEANS_OOM; rc == EMEANS_OOM && oom < 10; oom += rc == EMEANS_OOM) {
+		emeans_fail_countdown = oom + 1;
+		rc = fit(x, N, D, K, &p, &r);
+		emeans_fail_countdown = 0;
+		CHECK(rc == EMEANS_OK || strstr(r.err, "out of memory"), "%s", r.err);
+	}
+	CHECK(oom == 2, "the workspace and the seeding, %d allocations", oom);
+	counting_allocator a = {0, 0, 0};
+	p.allocator = (emeans_allocator) {counting_alloc, counting_release, &a};
+	stop_counter never = {0, 1 << 30};
+	p.interrupted = stop_after;
+	p.interrupt_ctx = &never;
+	CHECK(fit(x, N, D, K, &p, &r) == EMEANS_OK && a.allocs == 2, "%d allocations: %s", a.allocs, r.err);
+	for (int stop_at = 1; stop_at <= never.calls; stop_at++) {
+		stop_counter c = {0, stop_at};
+		p.interrupt_ctx = &c;
+		CHECK(fit(x, N, D, K, &p, &r) == EMEANS_INTERRUPTED && c.calls == stop_at, "stop at %d, asked %d times: %s",
+		      stop_at, c.calls, r.err);
+	}
+	CHECK(a.allocs == a.releases, "%d allocations, %d releases", a.allocs, a.releases);
+}
+
 //===--------------------------------------------------------------------===//
 // emeans_fit_external
 //===--------------------------------------------------------------------===//
@@ -1512,7 +1611,21 @@ static void *moving_alloc(void *ctx, size_t bytes, void **handle, char *err) {
 	return moving_pinned(ctx, b);
 }
 
+// Copies without a pin of the block, as DuckDB's store reads through a pin of its own, so parts may read one block at
+// once. Do not count on ThreadSanitizer to notice parts that pin a shared block instead: the atomic count of calls in
+// moving_fails orders them, which can hide the race. The CHECK in moving_pin is what catches it, when two pins overlap.
+static int moving_read(void *ctx, void *handle, size_t at, size_t bytes, void *dst, char *err) {
+	const moving_block *b = handle;
+	CHECK(at + bytes <= b->bytes, "read past the end of a block");
+	if (moving_fails(ctx, err)) {
+		return 1;
+	}
+	memcpy(dst, b->data + at, bytes);
+	return 0;
+}
+
 static void *moving_pin(void *ctx, void *handle, char *err) {
+	CHECK(((moving_block *)handle)->pins == 0, "pinned a block that is pinned: DuckDB's blocks do not count pins");
 	return moving_fails(ctx, err) ? NULL : moving_pinned(ctx, handle);
 }
 
@@ -1570,7 +1683,7 @@ static int external(const float *x, int64_t n, int64_t d, int64_t k, const emean
 	e->store.fail_at = e->fail_at;
 	array_source a = {x, n, d, 7, 0, 0};
 	emeans_row_source source = {array_next, &a};
-	emeans_store st = {moving_alloc, moving_pin, moving_unpin, moving_release, e->block_bytes, &e->store};
+	emeans_store st = {moving_alloc, moving_pin, moving_unpin, moving_read, moving_release, e->block_bytes, &e->store};
 	r->out = (emeans_output) {r->centroids, NULL, r->obj, 0, {0}};
 	r->err[0] = '\0';
 	int rc = emeans_fit_external(&source, n, d, k, p, &st, e->budget, &r->out, r->err);
@@ -1617,11 +1730,16 @@ static void test_external_matches_fit(void) {
 	make_blobs(x, N, D);
 	emeans_params p;
 	emeans_default_params(&p);
-	p.kmeans_plus_plus = 1;
+	p.seeding = EMEANS_SEED_PLUS_PLUS;
 	p.nepochs = 2.5; // passes of 1000, 500 and 1000 rows
 	p.batch_size = 64;
 	check_external(x, N, D, 12, &p, "k-means++");
 	check_external(x, N * D, 1, 12, &p, "one dimension"); // the same numbers; a row is smaller than its seeding state
+	p.seeding = EMEANS_SEED_PARALLEL;
+	check_external(x, N, D, 12, &p, "k-means||");
+	check_external(x, N * D, 1, 40, &p, "k-means||, one dimension");
+	check_external(x, 50, D, 50, &p, "k-means||, every row a seed");
+	p.seeding = EMEANS_SEED_PLUS_PLUS;
 	p.spherical = 1;
 	check_external(x, N, D, 7, &p, "spherical");
 	p.spherical = 0;
@@ -1646,6 +1764,8 @@ static void test_external_matches_fit(void) {
 		x[i] = i % D < 3 ? (float)((i / D) * 7919 % 2) : ((i / D) * 31 % 5 < 2 ? -0.0f : 0.0f);
 	}
 	check_external(x, N, D, 10, &p, "repeated rows");
+	p.seeding = EMEANS_SEED_PARALLEL;
+	check_external(x, N, D, 10, &p, "k-means||, repeated rows");
 }
 
 static void test_external_threads(void) {
@@ -1655,7 +1775,7 @@ static void test_external_threads(void) {
 	make_blobs(x, N, D);
 	emeans_params p;
 	emeans_default_params(&p);
-	p.kmeans_plus_plus = 1;
+	p.seeding = EMEANS_SEED_PLUS_PLUS;
 	p.nepochs = 1;
 	static fit_result one, many;
 	external_setup s = {1 << 16, 4e6, 0, {0}};
@@ -1679,16 +1799,24 @@ static void test_external_threads(void) {
 		s.fail_at = at;
 		CHECK(external(x, N, D, K, &p, &s, &many) == EMEANS_OOM && strstr(many.err, "no block"), "%s", many.err);
 	}
+	// k-means|| cuts the rows every 256, and a block of 50,000 bytes holds 390 rows of 128: threads share blocks. A round
+	// is 250,000 x about 3 candidates x 32 = 24e6, enough for 4 parts.
+	external_setup shared = {50000, 4e6, 0, {0}};
+	p.seeding = EMEANS_SEED_PARALLEL;
+	CHECK(external(x, N, D, K, &p, &shared, &many) == EMEANS_OK, "%s", many.err);
+	p.threads = 1;
+	CHECK(external(x, N, D, K, &p, &shared, &one) == EMEANS_OK, "%s", one.err);
+	CHECK(memcmp(one.centroids, many.centroids, sizeof(float) * K * D) == 0, "k-means|| the same on 4 threads");
 	free(x);
 }
 
-static void test_external_failures(void) {
+static void check_external_failures(emeans_seed_method seeding) {
 	enum { N = 60, D = 3, K = 4 };
 	float x[N * D];
 	make_blobs(x, N, D);
 	emeans_params p;
 	emeans_default_params(&p);
-	p.kmeans_plus_plus = 1;
+	p.seeding = seeding;
 	p.nepochs = 1;
 	p.batch_size = 16;
 	static fit_result r;
@@ -1723,6 +1851,11 @@ static void test_external_failures(void) {
 	}
 }
 
+static void test_external_failures(void) {
+	check_external_failures(EMEANS_SEED_PLUS_PLUS);
+	check_external_failures(EMEANS_SEED_PARALLEL);
+}
+
 static void test_external_errors(void) {
 	enum { N = 60, D = 3, K = 4 };
 	float x[N * D];
@@ -1731,8 +1864,8 @@ static void test_external_errors(void) {
 	emeans_default_params(&p);
 	static fit_result r;
 	external_setup s = {64, 500, 0, {0}};
-	CHECK(external(x, N, D, K, &p, &s, &r) == EMEANS_INVALID && strstr(r.err, "kmeans_plus_plus or init"), "%s", r.err);
-	p.kmeans_plus_plus = 1;
+	CHECK(external(x, N, D, K, &p, &s, &r) == EMEANS_INVALID && strstr(r.err, "a seeding method or init"), "%s", r.err);
+	p.seeding = EMEANS_SEED_PLUS_PLUS;
 	CHECK(external(x, N, D, N + 1, &p, &s, &r) == EMEANS_INVALID && strstr(r.err, "exceed"), "%s", r.err);
 	// 6 passes (5 and the seeding) x 60 rows x 4 x 3 = 4320.
 	p.max_work = 4319;
@@ -1742,7 +1875,7 @@ static void test_external_errors(void) {
 	x[100] = NAN;
 	CHECK(external(x, N, D, K, &p, &s, &r) == EMEANS_INVALID && strstr(r.err, "NaN"), "%s", r.err);
 	moving_store m = {0};
-	emeans_store st = {moving_alloc, moving_pin, moving_unpin, moving_release, 64, &m};
+	emeans_store st = {moving_alloc, moving_pin, moving_unpin, moving_read, moving_release, 64, &m};
 	array_source a = {x, 30, D, 7, 0, 0};
 	emeans_row_source source = {array_next, &a};
 	CHECK(emeans_fit_external(&source, N, D, K, &p, &st, 500, &r.out, r.err) == EMEANS_INVALID &&
@@ -2023,6 +2156,10 @@ int main(void) {
 	test_kmeans_plus_plus();
 	test_sq_dist_gather();
 	test_kmeans_plus_plus_threads();
+	test_seed_parallel();
+	test_choose_seeding();
+	test_seed_parallel_threads();
+	test_seed_parallel_failures();
 	test_kd_order();
 	test_kd_order_v();
 	test_kdtree_nearest();

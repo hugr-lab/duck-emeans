@@ -15,8 +15,17 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+// The setting emeans_agg_seeding: how emeans_agg and emeans_cluster_id choose the initial centroids. AUTO goes by the
+// sizes (emeans_choose_seeding), BAD is a value that is none of the three.
+enum {
+	EMEANS_AGG_SEEDING_AUTO = 0,
+	EMEANS_AGG_SEEDING_PLUS_PLUS = 1,
+	EMEANS_AGG_SEEDING_PARALLEL = 2,
+	EMEANS_AGG_SEEDING_BAD = 3
+};
+
 // What a query gives every state it fits: the buffer manager, the query to stop with (emeans_query.h),
-// the work limit (0: none) and the threads one fit may use.
+// the work limit (0: none), the threads one fit may use and the seeding.
 typedef struct {
 	emeans_mem *mem;
 	void *query;
@@ -28,6 +37,8 @@ typedef struct {
 	int own_threads;
 	// Owns the points' blocks until the query ends. NULL when the states are always freed (emeans_cluster_id).
 	emeans_blocks *owner;
+	int seeding;              // EMEANS_AGG_SEEDING_*
+	double seeding_threshold; // AUTO: the bytes from which on it may be k-means||
 } emeans_agg_context;
 
 size_t emeans_points_size(void);

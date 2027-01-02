@@ -21,6 +21,7 @@
 #include "emeans_functions.h"
 #include "emeans_query.h"
 #include "geo.h"
+#include "seed.h"
 #include "spatial.h"
 #include "vec_io.h"
 
@@ -602,6 +603,18 @@ static void free_fit(fit_buffers *b) {
 	free(b->obj);
 }
 
+// emeans_agg_seeding for the state's points.
+static emeans_seed_method seed_method(const agg_state *s, const emeans_agg_context *c) {
+	switch (c->seeding) {
+	case EMEANS_AGG_SEEDING_PLUS_PLUS:
+		return EMEANS_SEED_PLUS_PLUS;
+	case EMEANS_AGG_SEEDING_PARALLEL:
+		return EMEANS_SEED_PARALLEL;
+	default:
+		return emeans_choose_seeding(s->n, s->dim, s->k, c->seeding_threshold);
+	}
+}
+
 static void fit_params(const agg_state *s, const emeans_agg_context *c, emeans_params *p) {
 	emeans_default_params(p);
 	p->nepochs = s->nepochs;
@@ -609,9 +622,9 @@ static void fit_params(const agg_state *s, const emeans_agg_context *c, emeans_p
 	p->spherical = s->geographic;
 	p->max_work = c->max_work;
 	p->threads = c->threads;
-	// Unlike emeans() and the reference, k-means++ seeding: on 2-D maps, where the reference turns revival
-	// off, a random start left clusters up to 25% worse than PostGIS (docs/POSTGIS.md).
-	p->kmeans_plus_plus = 1;
+	// Unlike emeans() and the reference, k-means++ seeding, or k-means|| for many vectors: on 2-D maps, where the
+	// reference turns revival off, a random start left clusters up to 25% worse than PostGIS (docs/POSTGIS.md).
+	p->seeding = seed_method(s, c);
 	p->allocator = emeans_mem_allocator(c->mem);
 	emeans_query_attach(p, c->query);
 	if (c->own_threads) {
@@ -690,11 +703,25 @@ static int fit_external(agg_state *s, const layout *l, const emeans_params *p, e
 	return emeans_fit_external(&source, s->n, l->dim, s->k, p, &store, budget, out, err) != EMEANS_OK;
 }
 
+// The seeding settings, which fit_params reads. The threshold is checked whatever the method is; NaN fails it too.
+static int check_seeding(const emeans_agg_context *c, char *err) {
+	if (c->seeding == EMEANS_AGG_SEEDING_BAD) {
+		return emeans_error(err, "emeans_agg_seeding must be 'auto', 'kmeans++' or 'kmeans||'");
+	}
+	if (!(c->seeding_threshold >= 0)) {
+		return emeans_error(err, "emeans_agg_seeding_threshold must be a number of bytes, 0 or more");
+	}
+	return 0;
+}
+
 // The fit of a state's points: in canonical form and sorted, so the result does not depend on the order
 // rows arrived in. In memory when DuckDB grants what that takes, else with the rows in blocks; the result is the
 // same. s is pinned; on success b holds the centroids in b->c and out describes the run.
 static int fit_model(agg_state *s, const emeans_agg_context *c, const layout *l, fit_buffers *b,
                      emeans_output *out, char *err) {
+	if (check_seeding(c, err)) {
+		return 1;
+	}
 	emeans_params p;
 	fit_params(s, c, &p);
 	emeans_recipe recipe;
@@ -705,7 +732,7 @@ static int fit_model(agg_state *s, const emeans_agg_context *c, const layout *l,
 	}
 	*out = (emeans_output) {b->c, NULL, b->obj, 0, recipe};
 	double matrix = (double)s->n * (double)l->dim * sizeof(float);
-	double least = emeans_external_least(s->n, l->dim, s->k, &recipe, emeans_mem_block_bytes(c->mem));
+	double least = emeans_external_least(s->n, l->dim, s->k, &p, &recipe, emeans_mem_block_bytes(c->mem));
 	emeans_grant g = emeans_reserve(c->query, matrix + (matrix > workspace ? matrix : workspace), least);
 	int rc = g.fits ? fit_in_memory(s, l, &p, c->mem, out, err)
 	                : fit_external(s, l, &p, c->mem, g.granted, out, err);

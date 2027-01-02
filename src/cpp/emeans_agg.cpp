@@ -38,7 +38,9 @@ struct AggBindData : public FunctionData {
 	bool Equals(const FunctionData &other_p) const override {
 		auto &other = other_p.Cast<AggBindData>();
 		return context.mem == other.context.mem && context.query == other.context.query &&
-		       context.max_work == other.context.max_work && context.threads == other.context.threads;
+		       context.max_work == other.context.max_work && context.threads == other.context.threads &&
+		       context.seeding == other.context.seeding &&
+		       context.seeding_threshold == other.context.seeding_threshold;
 	}
 
 	emeans_agg_context context;
@@ -93,7 +95,8 @@ unique_ptr<FunctionData> Bind(BindAggregateFunctionInput &input) {
 	emeans_settings settings;
 	emeans_settings_read(reinterpret_cast<duckdb_client_context>(&wrapper), &settings);
 	emeans_agg_context agg {reinterpret_cast<emeans_mem *>(&BufferManager::GetBufferManager(context)), settings.query,
-	                        settings.max_work, settings.threads, 0, QueryBlocks(context)};
+	                        settings.max_work, settings.threads, 0, QueryBlocks(context), settings.seeding,
+	                        settings.seeding_threshold};
 	return make_uniq<AggBindData>(agg);
 }
 

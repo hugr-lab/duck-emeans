@@ -153,7 +153,43 @@ the same to the byte.
 5,000,000 points on the sphere, k = 64: 4.2 s before and after without a limit; under 200 MB out of memory before, 4.3 s
 after. In memory the peak is lower because the points are no longer in one block that doubles. The operating system's
 file cache held the temp files here; a set much larger than the machine's memory has not been measured, and there
-k-means++, which may read all rows once per centroid, will cost more.
+k-means++, which may read all rows once per centroid, will cost more. The k = 256 rows were measured with k-means++; see
+the next section.
+
+## k-means|| seeding (`emeans_agg`, `emeans_cluster_id`)
+
+Since 2 January 2027 sets with d ≥ 128, k ≥ 64 and n × d ≥ 2^28 (1 GB as float32) start from k-means|| (Bahmani et al.
+2012, `src/core/seed.c`): 5 rounds in which about k rows join the candidates, then k-means++ over the candidates, weighted
+by the rows nearest to them. It reads the rows six times rather than up to k times, and computes about five times the
+distances. "Before" is k-means++.
+
+From disk, `emeans_agg(v, 256, 2)` over 2,200,000 × 128 FLOAT (1.1 GB) from a database file, Apple M4 Max, one or two runs:
+
+| memory_limit | before | after |
+|---|---:|---:|
+| 40 GB | 3.7 to 4.0 s | 2.1 to 2.4 s |
+| 800 MB | 18.0 s | 5.1 s |
+
+In memory it depends on the kernel. With Accelerate (macOS) it is faster; the portable kernel (Linux) does not make up for
+the distances. The core alone, sets below the threshold forced to either seeding, mixtures of 600 clusters, 5 epochs, gcc 13
+-O3, single runs in containers on the M4 Max; x86-64 ran under emulation, so its times are only an indication, and a real
+x86 machine has not been measured:
+
+| n × d | k | threads | Linux arm64 | x86-64, emulated |
+|---|---:|---:|---:|---:|
+| 530,000 × 128 | 64 | 1 | 3.9 → 6.7 s | 4.5 → 7.7 s |
+| 530,000 × 128 | 256 | 1 | 11.4 → 17.1 s | 13.2 → 20.9 s |
+| 180,000 × 384 | 64 | 1 | 3.9 → 5.4 s | 4.4 → 5.9 s |
+| 180,000 × 384 | 256 | 1 | 11.9 → 16.5 s | |
+| 530,000 × 128 | 64 | 4 | 2.1 → 2.5 s | 1.8 → 2.7 s |
+| 530,000 × 128 | 256 | 4 | 4.8 → 5.3 s | 4.4 → 5.8 s |
+
+Hence the thresholds: below 1 GB a set mostly fits in memory, where Linux would only lose, and at smaller d it loses more
+(d = 64, k = 256, one epoch on one thread, portable kernel on macOS: 4.1 → 8.7 s).
+
+A prototype compared the quality after a whole fit of 5 epochs with k-means++ over 3 to 20 seeds: within 1% on
+Gaussian blobs (k = 8 to 256), uniform points, 64-d mixtures, and one dense city among 300 small places. Two rounds
+instead of five were 22% worse on the last one at k = 256, and k-means++ over a sample of 64 k rows 49%.
 
 ## k-means++ seeding (`emeans_agg`, `emeans_cluster_id`)
 
@@ -164,7 +200,8 @@ the run (profiled with macOS `sample`), against 2% for reading the input. Three 
 seeds and results to the bit:
 
 - the pass is split across `emeans_threads` parts, by the same rule as a batch (at least 4 million units of
-  work, here n × d, per part), and the total weight is summed afterwards in row order on one thread, so the
+  work, here n × d, per part), and the total weight is summed afterwards in row order on one thread (since January
+  2027: each part sums its chunks of 64 rows, and one thread adds the chunks' sums in order), so the
   draws do not depend on the thread count;
 - the distances are computed 8 rows at a time (`emeans_sq_dist_gather`): each row keeps its own sum, in the
   same order as `emeans_sq_dist`, so the dependent additions of 8 rows overlap. Every row goes through that
