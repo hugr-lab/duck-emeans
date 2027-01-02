@@ -24,6 +24,8 @@
 #define CHECK_WORK 2e9      // rows x candidates x d per thread between two looks at p->interrupted
 #define MAX_ROUNDS 20       // when a few far rows take all the weight, EMEANS_SEED_ROUNDS may give fewer than k
 
+#define TAKEN (-1.0)         // the weight of a candidate that is a seed
+
 // From these sizes on (docs/BENCHMARK.md, "k-means|| seeding").
 #define PARALLEL_MIN_D 128
 #define PARALLEL_MIN_K 64
@@ -331,6 +333,7 @@ static void lower_cand_part(void *arg, int part, int parts) {
 static void take_seed(seeder *s, int64_t j, int64_t at) {
 	int64_t d = s->in->d;
 	memcpy(s->c + j * d, s->cand + at * d, (size_t)d * sizeof(float));
+	s->weight[at] = TAKEN;
 	for (int64_t m = 0; m < j; m++) {
 		s->gap[m] = emeans_sq_dist(s->c + j * d, s->c + m * d, d);
 	}
@@ -340,11 +343,21 @@ static void take_seed(seeder *s, int64_t j, int64_t at) {
 	                 min_int((double)s->count * (double)d / WORK_PER_THREAD, s->max_parts));
 }
 
-// A candidate drawn with its probability proportional to s->draw; when nothing weighs anything, uniformly.
-static int64_t draw_candidate(seeder *s) {
+// The q-th candidate that is not a seed.
+static int64_t untaken(const seeder *s, int64_t q) {
+	int64_t at = 0;
+	while (s->weight[at] == TAKEN || q-- > 0) {
+		at++;
+	}
+	return at;
+}
+
+// Candidate for seed j, drawn with its probability proportional to s->draw; when nothing weighs anything, uniformly
+// from those that are not seeds yet.
+static int64_t draw_candidate(seeder *s, int64_t j) {
 	double total = sum_of(s->draw, s->count);
 	if (!(total > 0)) {
-		return (int64_t)emeans_rng_below(&s->rng, (uint64_t)s->count);
+		return untaken(s, (int64_t)emeans_rng_below(&s->rng, (uint64_t)(s->count - j)));
 	}
 	double target = emeans_rng_open01(&s->rng) * total;
 	int64_t last = 0;
@@ -356,9 +369,9 @@ static int reduce(seeder *s) {
 	memcpy(s->draw, s->weight, (size_t)s->count * sizeof(double));
 	int rc = EMEANS_OK;
 	for (int64_t j = 0; rc == EMEANS_OK && j < s->in->k; j++) {
-		take_seed(s, j, draw_candidate(s));
+		take_seed(s, j, draw_candidate(s, j));
 		for (int64_t i = 0; i < s->count; i++) {
-			s->draw[i] = s->weight[i] * s->cand_dist[i];
+			s->draw[i] = s->weight[i] == TAKEN ? 0 : s->weight[i] * s->cand_dist[i];
 		}
 		rc = check_stop(s);
 	}

@@ -196,8 +196,25 @@ static void store_unpin(void *, void *handle) {
 	emeans_block_unpin(static_cast<emeans_block *>(handle));
 }
 
+struct StoreCopy {
+	size_t at, bytes;
+	void *dst;
+};
+
+static int copy_out(const void *data, void *arg) {
+	auto copy = static_cast<const StoreCopy *>(arg);
+	memcpy(copy->dst, static_cast<const char *>(data) + copy->at, copy->bytes);
+	return 0;
+}
+
+static int store_read(void *, void *handle, size_t at, size_t bytes, void *dst, char *err) {
+	StoreCopy copy {at, bytes, dst};
+	return emeans_block_read(static_cast<emeans_block *>(handle), copy_out, &copy, err);
+}
+
 extern "C" emeans_store emeans_mem_store(emeans_mem *mem) {
-	return emeans_store {alloc_workspace, store_pin, store_unpin, release_workspace, emeans_mem_block_bytes(mem), mem};
+	return emeans_store {alloc_workspace,   store_pin, store_unpin, store_read,
+	                     release_workspace, emeans_mem_block_bytes(mem), mem};
 }
 
 struct emeans_reservation {

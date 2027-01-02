@@ -9,12 +9,15 @@
 #include <stdint.h>
 
 // Blocks that may leave memory while they are not pinned. alloc gives a pinned block (contents undefined) and its
-// handle; pin may move it. Different blocks may be pinned and unpinned on several threads at once. alloc and pin
-// return NULL with a message in err (EMEANS_ERR_LEN bytes).
+// handle; pin may move it. Pins are not counted: a block is pinned once at a time, by one thread, though different
+// blocks may be pinned and unpinned on several threads at once. read copies bytes [at, at + bytes) of a block to dst,
+// on any number of threads at once. alloc and pin return NULL, and read 1, with a message in err (EMEANS_ERR_LEN
+// bytes).
 typedef struct {
 	void *(*alloc)(void *ctx, size_t bytes, void **handle, char *err);
 	void *(*pin)(void *ctx, void *handle, char *err);
 	void (*unpin)(void *ctx, void *handle);
+	int (*read)(void *ctx, void *handle, size_t at, size_t bytes, void *dst, char *err);
 	void (*release)(void *ctx, void *handle); // pinned or not
 	size_t block_bytes;                       // the size that is cheapest to move
 	void *ctx;

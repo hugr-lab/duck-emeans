@@ -1273,7 +1273,18 @@ static void *moving_alloc(void *ctx, size_t bytes, void **handle, char *err) {
 	return moving_pinned(ctx, b);
 }
 
+static int moving_read(void *ctx, void *handle, size_t at, size_t bytes, void *dst, char *err) {
+	const moving_block *b = handle;
+	CHECK(at + bytes <= b->bytes, "read past the end of a block");
+	if (moving_fails(ctx, err)) {
+		return 1;
+	}
+	memcpy(dst, b->data + at, bytes);
+	return 0;
+}
+
 static void *moving_pin(void *ctx, void *handle, char *err) {
+	CHECK(((moving_block *)handle)->pins == 0, "pinned a block that is pinned: DuckDB's blocks do not count pins");
 	return moving_fails(ctx, err) ? NULL : moving_pinned(ctx, handle);
 }
 
@@ -1331,7 +1342,7 @@ static int external(const float *x, int64_t n, int64_t d, int64_t k, const emean
 	e->store.fail_at = e->fail_at;
 	array_source a = {x, n, d, 7, 0, 0};
 	emeans_row_source source = {array_next, &a};
-	emeans_store st = {moving_alloc, moving_pin, moving_unpin, moving_release, e->block_bytes, &e->store};
+	emeans_store st = {moving_alloc, moving_pin, moving_unpin, moving_read, moving_release, e->block_bytes, &e->store};
 	r->out = (emeans_output) {r->centroids, NULL, r->obj, 0, {0}};
 	r->err[0] = '\0';
 	int rc = emeans_fit_external(&source, n, d, k, p, &st, e->budget, &r->out, r->err);
@@ -1443,6 +1454,14 @@ static void test_external_threads(void) {
 		s.fail_at = at;
 		CHECK(external(x, N, D, K, &p, &s, &many) == EMEANS_OOM && strstr(many.err, "no block"), "%s", many.err);
 	}
+	// k-means|| cuts the rows every 256, and a block of 50,000 bytes holds 390 rows of 128: threads share blocks. A round
+	// is 250,000 x about 3 candidates x 32 = 24e6, enough for 4 parts.
+	external_setup shared = {50000, 4e6, 0, {0}};
+	p.seeding = EMEANS_SEED_PARALLEL;
+	CHECK(external(x, N, D, K, &p, &shared, &many) == EMEANS_OK, "%s", many.err);
+	p.threads = 1;
+	CHECK(external(x, N, D, K, &p, &shared, &one) == EMEANS_OK, "%s", one.err);
+	CHECK(memcmp(one.centroids, many.centroids, sizeof(float) * K * D) == 0, "k-means|| the same on 4 threads");
 	free(x);
 }
 
@@ -1511,7 +1530,7 @@ static void test_external_errors(void) {
 	x[100] = NAN;
 	CHECK(external(x, N, D, K, &p, &s, &r) == EMEANS_INVALID && strstr(r.err, "NaN"), "%s", r.err);
 	moving_store m = {0};
-	emeans_store st = {moving_alloc, moving_pin, moving_unpin, moving_release, 64, &m};
+	emeans_store st = {moving_alloc, moving_pin, moving_unpin, moving_read, moving_release, 64, &m};
 	array_source a = {x, 30, D, 7, 0, 0};
 	emeans_row_source source = {array_next, &a};
 	CHECK(emeans_fit_external(&source, N, D, K, &p, &st, 500, &r.out, r.err) == EMEANS_INVALID &&

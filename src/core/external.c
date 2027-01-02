@@ -628,19 +628,19 @@ static int seed_plus_plus(const ext_fit *f, float *c) {
 	return rc;
 }
 
-// Rows [lo, lo + count) of the sorted rows, into buf, a block pinned at a time.
+// Rows [lo, lo + count) of the sorted rows, into buf. By the store's read, not a pin: a chunk of rows may begin or end
+// inside a block that another thread reads too.
 static const float *read_sorted(void *ctx, int64_t lo, int64_t count, float *buf, char *err) {
 	const row_list *x = ctx;
-	size_t d = x->row_bytes / sizeof(float);
+	char *dst = (char *)buf;
 	for (int64_t done = 0; done < count;) {
 		int64_t b = (lo + done) / x->per_block, at = (lo + done) % x->per_block;
 		int64_t take = count - done < x->per_block - at ? count - done : x->per_block - at;
-		char *data;
-		if (list_pin(x, b, &data, err) != EMEANS_OK) {
+		size_t bytes = (size_t)take * x->row_bytes;
+		if (x->st->read(x->st->ctx, x->blocks[b].handle, (size_t)at * x->row_bytes, bytes, dst, err)) {
 			return NULL;
 		}
-		memcpy(buf + (size_t)done * d, data + (size_t)at * x->row_bytes, (size_t)take * x->row_bytes);
-		list_unpin(x, b);
+		dst += bytes;
 		done += take;
 	}
 	return buf;
