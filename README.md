@@ -168,7 +168,7 @@ cap the work up front, in units of rows × k × d summed over the passes:
 SET emeans_max_work = 1e12;   -- default 0: no cap
 ```
 
-A call splits a large batch, and each k-means++ seeding pass of `emeans_agg`, into up to `emeans_threads` parts
+A call splits a large batch, and each seeding pass of `emeans_agg`, into up to `emeans_threads` parts
 (default 0, meaning DuckDB's `threads` setting), run as tasks on DuckDB's own scheduler. Small calls, such as one
 per group in a `GROUP BY`, stay on one thread. The result does not depend on the thread count.
 

@@ -29,16 +29,18 @@ typedef struct {
 
 // The result of emeans_sort_rows and then emeans_fit over the source's n rows, to the bit, in about `budget` bytes of
 // pinned memory: it is a goal, not a bound. emeans_external_least is needed whatever the budget. Every pass writes its
-// rows once and reads them twice; k-means++ reads the rows that may come closer once per centroid.
+// rows once and reads them twice; k-means++ reads the rows that may come closer once per centroid, k-means|| reads all
+// of them about six times.
 //
-// p needs kmeans_plus_plus or init: a random start is not implemented. out->labels is not used. A backend sees a
+// p needs a seeding method or init: a random start is not implemented. out->labels is not used. A backend sees a
 // stream (emeans_backend_state.x_stable is 0).
 int emeans_fit_external(const emeans_row_source *source, int64_t n, int64_t d, int64_t k, const emeans_params *p,
                         const emeans_store *store, double budget, emeans_output *out, char *err);
 
-// The bytes an external fit needs at least, about: a batch (B x d floats), the centroids, 8 bytes per row for the
-// pass's permutation, and a few blocks.
-double emeans_external_least(int64_t n, int64_t d, int64_t k, const emeans_recipe *recipe, size_t block_bytes);
+// The bytes an external fit needs at least, about: a few blocks, and the larger of a pass (a batch of B x d floats, the
+// centroids, 8 bytes per row for the permutation) and k-means|| (12 bytes per row and about 6 k x d floats).
+double emeans_external_least(int64_t n, int64_t d, int64_t k, const emeans_params *p, const emeans_recipe *recipe,
+                             size_t block_bytes);
 
 // What emeans_fit would use for n x d rows: the recipe, and the bytes of its workspace (the rows and labels are the
 // caller's). Fails as emeans_fit does for the same sizes and parameters.

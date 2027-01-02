@@ -6,6 +6,7 @@
 #include "parallel.h"
 #include "recipe.h"
 #include "rng.h"
+#include "seed.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -15,7 +16,7 @@
 // emeans_fit on rows that stay in blocks of an emeans_store, pinned a few at a time:
 //
 // 1. An external sort into emeans_sort_rows' order: sorted runs, then merges.
-// 2. k-means++ over the sorted rows, block by block, with emeans_fit's own steps (external.h).
+// 2. k-means++ over the sorted rows, block by block, with emeans_fit's own steps (external.h), or k-means|| (seed.h).
 // 3. Per pass, emeans_fit's permutation. Reading rows in its order would read a block per row, so the pass's
 //    positions are cut into ranges: one scan of the rows appends each to its range's list, and a list at a time is
 //    put in order in memory and fed to the core's stream, which gives emeans_fit's result for rows in that order.
@@ -501,14 +502,6 @@ static int seed_parts(const seeding *s) {
 	return (int)clamp((double)s->f->n * (double)s->f->d / WORK_PER_THREAD, 1, most < 1 ? 1 : most);
 }
 
-static void run_seed_parts(const ext_fit *f, seed_task *t, int parts) {
-	if (parts > 1 && f->p->parallel) {
-		f->p->parallel(f->p->parallel_ctx, seed_part, t, parts);
-	} else {
-		emeans_parallel_for(seed_part, t, parts);
-	}
-}
-
 // The sum of min_dist in row order, as emeans_fit adds it: the draws depend on its last bit.
 static int sum_min_dist(const seeding *s, double *total) {
 	*total = 0;
@@ -535,7 +528,7 @@ static int lower_min_dist(const seeding *s, part_result *results, double *total)
 	int parts = seed_parts(s);
 	memset(results, 0, (size_t)parts * sizeof(part_result));
 	seed_task t = {s, results};
-	run_seed_parts(f, &t, parts);
+	emeans_run_parts(f->p, seed_part, &t, parts);
 	for (int i = 0; i < parts; i++) {
 		if (results[i].rc != EMEANS_OK) {
 			snprintf(f->err, EMEANS_ERR_LEN, "%s", results[i].err);
@@ -624,7 +617,7 @@ static void free_groups(seeding *s) {
 }
 
 // emeans_fit's k-means++ start into c.
-static int seed_centroids(const ext_fit *f, float *c) {
+static int seed_plus_plus(const ext_fit *f, float *c) {
 	seeding s = {f, c, emeans_calloc((size_t)f->k, sizeof(double)), NULL, 0, 0, 0};
 	part_result *results = emeans_calloc(EMEANS_MAX_THREADS, sizeof(part_result));
 	int rc = s.seed_gap && results ? alloc_groups(&s) : out_of_memory(f->err);
@@ -632,6 +625,39 @@ static int seed_centroids(const ext_fit *f, float *c) {
 	free_groups(&s);
 	free(s.seed_gap);
 	free(results);
+	return rc;
+}
+
+// Rows [lo, lo + count) of the sorted rows, into buf, a block pinned at a time.
+static const float *read_sorted(void *ctx, int64_t lo, int64_t count, float *buf, char *err) {
+	const row_list *x = ctx;
+	size_t d = x->row_bytes / sizeof(float);
+	for (int64_t done = 0; done < count;) {
+		int64_t b = (lo + done) / x->per_block, at = (lo + done) % x->per_block;
+		int64_t take = count - done < x->per_block - at ? count - done : x->per_block - at;
+		char *data;
+		if (list_pin(x, b, &data, err) != EMEANS_OK) {
+			return NULL;
+		}
+		memcpy(buf + (size_t)done * d, data + (size_t)at * x->row_bytes, (size_t)take * x->row_bytes);
+		list_unpin(x, b);
+		done += take;
+	}
+	return buf;
+}
+
+// emeans_fit's k-means|| start into c (seed.c). The 12 bytes per row that it needs are pinned.
+static int seed_parallel(const ext_fit *f, float *c) {
+	void *min_dist, *nearest = NULL, *hm = NULL, *hn = NULL;
+	int rc = store_array(f, f->n, 1, sizeof(double), &min_dist, &hm);
+	rc = rc ? rc : store_array(f, f->n, 1, sizeof(int32_t), &nearest, &hn);
+	if (rc == EMEANS_OK) {
+		row_list x = f->x;
+		emeans_seed_input in = {f->n, f->d, f->k, f->p, min_dist, nearest, read_sorted, &x};
+		rc = emeans_seed_parallel(&in, c, f->err);
+	}
+	store_free(f, hm);
+	store_free(f, hn);
 	return rc;
 }
 
@@ -669,8 +695,13 @@ static double pass_bytes(int64_t n, int64_t d, int64_t k, const emeans_recipe *r
 
 #define LEAST_BLOCKS 8 // for a merge of two runs, or a few ranges
 
-double emeans_external_least(int64_t n, int64_t d, int64_t k, const emeans_recipe *recipe, size_t block_bytes) {
-	return pass_bytes(n, d, k, recipe) + LEAST_BLOCKS * (double)block_bytes;
+double emeans_external_least(int64_t n, int64_t d, int64_t k, const emeans_params *p, const emeans_recipe *recipe,
+                             size_t block_bytes) {
+	double passes = pass_bytes(n, d, k, recipe), seeding = 0;
+	if (!p->init && p->seeding == EMEANS_SEED_PARALLEL) {
+		seeding = (double)SEED_ROW_BYTES * (double)n + emeans_seed_bytes(n, d, k, p->threads);
+	}
+	return (passes > seeding ? passes : seeding) + LEAST_BLOCKS * (double)block_bytes;
 }
 
 // The inverse of a permutation of 0..n-1, in place, cycle by cycle; an entry that is done is kept as its complement.
@@ -802,7 +833,7 @@ static int stream_passes(const ext_fit *f, emeans_stream *stream) {
 static int fit_from(const ext_fit *f, const float *c, emeans_output *out) {
 	emeans_params p = *f->p;
 	p.init = c;
-	p.kmeans_plus_plus = 0;
+	p.seeding = EMEANS_SEED_RANDOM;
 	emeans_stream *stream;
 	int rc = emeans_stream_begin(f->n, f->d, f->k, &p, out, &stream, f->err);
 	rc = rc ? rc : stream_passes(f, stream);
@@ -817,7 +848,8 @@ static int fit_sorted(const ext_fit *f, emeans_output *out) {
 	}
 	size_t bytes;
 	float *c = emeans_array_bytes(f->k, f->d, sizeof(float), &bytes) ? NULL : emeans_malloc(bytes);
-	int rc = c ? seed_centroids(f, c) : out_of_memory(f->err);
+	int rc = c ? EMEANS_OK : out_of_memory(f->err);
+	rc = rc ? rc : (f->p->seeding == EMEANS_SEED_PARALLEL ? seed_parallel(f, c) : seed_plus_plus(f, c));
 	rc = rc ? rc : fit_from(f, c, out);
 	free(c);
 	return rc;
@@ -825,8 +857,8 @@ static int fit_sorted(const ext_fit *f, emeans_output *out) {
 
 int emeans_fit_external(const emeans_row_source *source, int64_t n, int64_t d, int64_t k, const emeans_params *p,
                         const emeans_store *store, double budget, emeans_output *out, char *err) {
-	if (!p->init && !p->kmeans_plus_plus) {
-		return emeans_error(err, "an external fit needs kmeans_plus_plus or init");
+	if (!p->init && p->seeding == EMEANS_SEED_RANDOM) {
+		return emeans_error(err, "an external fit needs a seeding method or init");
 	}
 	ext_fit f = {.source = source, .n = n, .d = d, .k = k, .p = p, .st = store, .budget = budget, .err = err};
 	double workspace;

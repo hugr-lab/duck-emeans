@@ -153,7 +153,43 @@ the same to the byte.
 5,000,000 points on the sphere, k = 64: 4.2 s before and after without a limit; under 200 MB out of memory before, 4.3 s
 after. In memory the peak is lower because the points are no longer in one block that doubles. The operating system's
 file cache held the temp files here; a set much larger than the machine's memory has not been measured, and there
-k-means++, which may read all rows once per centroid, will cost more.
+k-means++, which may read all rows once per centroid, will cost more. The k = 256 rows were measured with k-means++; see
+the next section.
+
+## k-means|| seeding (`emeans_agg`, `emeans_cluster_id`)
+
+Since 2 January 2027 sets with d ≥ 128, k ≥ 64 and n × d ≥ 2^26 (256 MB) start from k-means|| (Bahmani et al. 2012,
+`src/core/seed.c`): 5 rounds in which about k rows join the candidates, then k-means++ over the candidates, weighted by
+the rows nearest to them. Measured on the Apple M4 Max; "before" is k-means++.
+
+`emeans_agg(v, 256, 2)` over 1,000,000 × 128 FLOAT (512 MB) from a database file, two runs each:
+
+| memory_limit | before | after |
+|---|---:|---:|
+| 40 GB | 1.65 to 1.76 s | 0.92 to 1.63 s |
+| 400 MB | 9.5 to 9.7 s | 3.0 to 3.1 s |
+
+The core alone, one epoch, mixtures of 600 clusters, in seconds. The time includes the seeding and the pass; the
+objective is that of the pass, k-means|| / k-means++, below 1 is better. "Portable" is the kernel without Accelerate, as
+on Linux, here on the same Mac:
+
+| n × d | k | 8 threads | 1 thread | portable, 1 thread | objective |
+|---|---:|---:|---:|---:|---:|
+| 530,000 × 128 | 64 | 0.29 → 0.17 | 1.11 → 0.71 | 1.53 → 2.41 | 0.992 |
+| 530,000 × 128 | 256 | 1.04 → 0.22 | 3.90 → 1.18 | 5.99 → 7.54 | 0.972 |
+| 260,000 × 256 | 64 | | | 1.36 → 2.14 | 0.999 |
+| 260,000 × 256 | 256 | | | 5.43 → 8.00 | 0.994 |
+| 1,100,000 × 64 | 256 | 0.75 → 0.33 | 3.26 → 1.85 | 4.06 → 8.73 | 0.987 |
+| 4,200,000 × 16 | 256 | 1.67 → 1.04 | 4.81 → 6.03 | | 1.003 |
+
+So k-means|| computes about five times the distances, which Accelerate makes up for and the portable kernel does not:
+there a set that fits in memory pays, by 26% to 58% of a one-epoch fit at d = 128 (the default is five epochs). In return
+it reads the rows six times rather than up to k times when they are on disk. That is why smaller d, where it costs most,
+keeps k-means++ (the last two rows). An x86 Linux machine has not been measured.
+
+A prototype compared the quality after a whole fit of 5 epochs with k-means++ over 3 to 20 seeds: within 1% on
+Gaussian blobs (k = 8 to 256), uniform points, 64-d mixtures, and one dense city among 300 small places. Two rounds
+instead of five were 22% worse on the last one at k = 256, and k-means++ over a sample of 64 k rows 49%.
 
 ## k-means++ seeding (`emeans_agg`, `emeans_cluster_id`)
 

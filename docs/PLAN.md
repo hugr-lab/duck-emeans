@@ -280,7 +280,7 @@ What the prototype settled:
   `emeans()`'s (tested); the spherical variant finds the same centroids as `emeans_spherical()` on the
   axis test.
 
-Not done: k-means++ or k-means|| starts (one pass per centroid, or a few with k-means||, Bahmani et al.
+Not done here (`emeans_agg` has both, `src/core/seed.c`): k-means++ or k-means|| starts (one pass per centroid, or a few with k-means||, Bahmani et al.
 2012), the batch-law and step overrides (`batch_size` is there), and comparing the stream with faiss-cpu
 directly (it is compared with `emeans()`, which is).
 

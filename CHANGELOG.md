@@ -12,7 +12,7 @@
   `ST_ClusterKMeans`. Geographic CRSs are clustered on the sphere (antimeridian and poles included) with
   distances in metres; planar ones keep full precision in projected coordinates; results do not depend
   on row order or thread count.
-- `emeans_agg` starts from k-means++ seeds (`kmeans_plus_plus` in the core): on 2-D maps a random start
+- `emeans_agg` starts from k-means++ seeds (`seeding` in the core): on 2-D maps a random start
   left clusters up to 25% worse than PostGIS's `ST_ClusterKMeans`; with k-means++ they are within 3%.
   `emeans()` keeps the reference's random start.
 - `emeans_trace()`: a run of e-means or Lloyd recorded as frames of centroids with train and held-out test
@@ -24,6 +24,10 @@
 - Threads: a large batch's assignment is split across up to `emeans_threads` threads (default: DuckDB's
   `threads` setting), with identical results on any number. POSIX threads, Win32 threads, and one thread
   in WASM.
+- `emeans_agg` and `emeans_cluster_id` choose the initial centroids of large sets of vectors (at least 128 dimensions,
+  64 clusters and 2^26 values, 256 MB as float32) by k-means||, in about six passes over the rows instead of up to one
+  per cluster. **Their results for such sets change**, for the same seed too; points and smaller sets keep theirs.
+  `emeans_max_work` counts five passes for it, one for k-means++.
 - `emeans_agg` works from disk when a fit does not get the memory it needs, as DuckDB's sorts and joins do (`memory_limit`,
   `operator_memory_limit`, `temp_directory`), with the same result: a million 128-d vectors, 512 MB, under a 200 MB
   limit. Before, it failed with an out-of-memory error.

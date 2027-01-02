@@ -21,6 +21,7 @@
 #include "emeans_functions.h"
 #include "emeans_query.h"
 #include "geo.h"
+#include "seed.h"
 #include "vec_io.h"
 
 #include <math.h>
@@ -608,9 +609,9 @@ static void fit_params(const agg_state *s, const emeans_agg_context *c, emeans_p
 	p->spherical = s->geographic;
 	p->max_work = c->max_work;
 	p->threads = c->threads;
-	// Unlike emeans() and the reference, k-means++ seeding: on 2-D maps, where the reference turns revival
-	// off, a random start left clusters up to 25% worse than PostGIS (docs/POSTGIS.md).
-	p->kmeans_plus_plus = 1;
+	// Unlike emeans() and the reference, k-means++ seeding, or k-means|| for many vectors: on 2-D maps, where the
+	// reference turns revival off, a random start left clusters up to 25% worse than PostGIS (docs/POSTGIS.md).
+	p->seeding = emeans_choose_seeding(s->n, s->dim, s->k);
 	p->allocator = emeans_mem_allocator(c->mem);
 	emeans_query_attach(p, c->query);
 	if (c->own_threads) {
@@ -704,7 +705,7 @@ static int fit_model(agg_state *s, const emeans_agg_context *c, const layout *l,
 	}
 	*out = (emeans_output) {b->c, NULL, b->obj, 0, recipe};
 	double matrix = (double)s->n * (double)l->dim * sizeof(float);
-	double least = emeans_external_least(s->n, l->dim, s->k, &recipe, emeans_mem_block_bytes(c->mem));
+	double least = emeans_external_least(s->n, l->dim, s->k, &p, &recipe, emeans_mem_block_bytes(c->mem));
 	emeans_grant g = emeans_reserve(c->query, matrix + (matrix > workspace ? matrix : workspace), least);
 	int rc = g.fits ? fit_in_memory(s, l, &p, c->mem, out, err)
 	                : fit_external(s, l, &p, c->mem, g.granted, out, err);

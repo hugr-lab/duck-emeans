@@ -51,7 +51,7 @@ different hash groups do not count each other.
 
 Every function that fits stops when its query is interrupted (Ctrl-C in the CLI, `con.interrupt()` in
 Python) or passes `max_execution_time`, with DuckDB's own error. The fit checks once per step (and once per
-k-means++ centroid); `emeans_stream` also stops while DuckDB is still sorting a pass. The fitting functions are
+seeded centroid); `emeans_stream` also stops while DuckDB is still sorting a pass. The fitting functions are
 volatile, so a call with constant arguments runs when the query runs, not while DuckDB plans it.
 
 ```sql
@@ -72,7 +72,9 @@ the limit at once fails with DuckDB's out-of-memory error instead of taking the 
   `memory_limit`, `operator_memory_limit` and what other operators use. If it does not get enough, it keeps its rows
   on disk too. The result is the same either way. What must fit in memory is one batch (B × d floats), the centroids
   and 8 bytes per row. One million 128-d vectors (512 MB), k = 16, two epochs: 0.6 s in memory, 5.5 s under
-  `memory_limit = '200MB'` on 4 threads. At large k it costs more, as k-means++ reads the rows once per centroid.
+  `memory_limit = '200MB'` on 4 threads.
+  With k = 256: 0.9 to 1.6 s in memory, 3.1 s under 400 MB. Choosing the initial centroids reads large sets of vectors about
+  six times (k-means||), and smaller ones and points up to once per cluster (k-means++).
 - **`emeans_stream`** holds a batch (B × d floats) and the centroids, and DuckDB's sort spills each pass.
   See [Streaming](../functions/stream.md#memory).
 - The window forms (`emeans_agg(...) OVER`, `emeans_cluster_id`) fit in the same way, but DuckDB's window operator
