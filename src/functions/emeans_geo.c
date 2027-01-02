@@ -9,11 +9,13 @@
 #include "emeans_functions.h"
 #include "geo.h"
 #include "recipe.h"
+#include "spatial.h"
 #include "vec_io.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 enum { ROW_OK = 0, ROW_NULL = 1, ROW_ERROR = 2 };
 
@@ -69,12 +71,14 @@ static int read_centroids(duckdb_vector cents, idx_t row, centroid_list *c, char
 	return 0;
 }
 
+// Nearest by squared distance in double (emeans_sq_dist_d), the lowest index among equally near ones: the
+// label emeans_cluster_id's kd-tree gives (src/core/spatial.h).
 static int32_t nearest_planar(const centroid_list *c, double x, double y, double *distance) {
+	const double p[2] = {x, y};
 	int32_t best = 0;
 	double best_d = INFINITY;
 	for (int64_t j = 0; j < c->k; j++) {
-		double dx = x - c->xy[2 * j], dy = y - c->xy[2 * j + 1];
-		double d = dx * dx + dy * dy;
+		double d = emeans_sq_dist_d(p, c->xy + 2 * j, 2);
 		if (d < best_d) {
 			best_d = d;
 			best = (int32_t)j;
@@ -84,22 +88,24 @@ static int32_t nearest_planar(const centroid_list *c, double x, double y, double
 	return best;
 }
 
-// In double precision throughout: the distance is reported, and float32 unit vectors would put ~0.2 m of
-// rounding into it.
+// Chosen by chord length between unit vectors, which orders centroids as the great-circle distance does
+// and is what emeans_cluster_id compares; the reported distance is the great-circle one, in double
+// throughout: float32 unit vectors would put ~0.2 m of rounding into it.
 static int32_t nearest_geographic(const centroid_list *c, double lon, double lat, double *distance) {
-	double p[3], q[3];
+	double p[3], q[3], best_q[3] = {0, 0, 0};
 	emeans_lonlat_to_unit_d(lon, lat, p);
 	int32_t best = 0;
 	double best_d = INFINITY;
 	for (int64_t j = 0; j < c->k; j++) {
 		emeans_lonlat_to_unit_d(c->xy[2 * j], c->xy[2 * j + 1], q);
-		double d = emeans_great_circle_m_d(p, q);
+		double d = emeans_sq_dist_d(p, q, 3);
 		if (d < best_d) {
 			best_d = d;
 			best = (int32_t)j;
+			memcpy(best_q, q, sizeof(q));
 		}
 	}
-	*distance = best_d;
+	*distance = emeans_great_circle_m_d(p, best_q);
 	return best;
 }
 

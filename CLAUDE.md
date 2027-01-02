@@ -57,6 +57,16 @@ Use `rtk` as a command prefix in this environment (see the user's global instruc
   its window hash group when it starts (at least 1): fewer threads at once, not a bound. On macOS the kernel uses Accelerate's
   `cblas_sgemm` (`EMEANS_USE_ACCELERATE`, set by CMake and the Makefile); `use_blas = 0` forces the
   portable loop, so the tests cover both.
+- `src/core/spatial.c`: for points (d <= 3), the kd order, the exact kd-tree nearest centroid that labels
+  `emeans_agg`/`emeans_cluster_id` rows (in parts, as the labels' threads split them), and `emeans_seed_blocks`,
+  k-means++ over blocks of rows with bounding boxes, used for d <= 3 at k >= 128 (`SEED_BLOCKS_MIN_K`; below it the
+  full pass is faster). A bound only rules something out after lowering it by `EMEANS_BOUND_MARGIN`, so rounding
+  never changes a label or a min_dist (test_kdtree_nearest, test_seed_blocks). The blocks only choose which rows to
+  recompute: min_dist stays by row, and the draw goes through sums over chunks of `EMEANS_DRAW_ROWS` consecutive rows
+  (`external.h`), of which the blocks recompute only those they touched. Every k-means++ fit (all rows, blocks,
+  `emeans_fit_external`) sums and draws through the same chunks, so the seeds agree to the bit
+  (test_external_matches_fit). Ordering the rows asks the query's
+  interrupt callback on ranges of 65,536 rows or more.
 - `src/core/external.c` (`external.h`): `emeans_fit_external`, the fit with its rows in an `emeans_store`'s blocks, for
   `emeans_agg` when `emeans_reserve` (DuckDB's `TemporaryMemoryManager`) does not grant a fit in memory. It must give
   `emeans_fit`'s result to the bit, or the answer would depend on free memory: a change to the seeding, the

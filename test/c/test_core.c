@@ -10,6 +10,7 @@
 #include "parallel.h"
 #include "recipe.h"
 #include "rng.h"
+#include "spatial.h"
 
 #include <math.h>
 #include <stdatomic.h>
@@ -17,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int failures = 0;
 
@@ -897,6 +899,341 @@ static void test_kmeans_plus_plus_threads(void) {
 	free(x);
 }
 
+//===--------------------------------------------------------------------===//
+// Spatial: kd order, nearest centroid, k-means++ on blocks
+//===--------------------------------------------------------------------===//
+
+// A small LCG for test data (state passed in, no globals): values in [0, 1).
+static double lcg01(uint64_t *state) {
+	*state = *state * 6364136223846793005ULL + 1442695040888963407ULL;
+	return (double)(*state >> 11) / 9007199254740992.0;
+}
+
+static void test_kd_order(void) {
+	// 1000 points, a quarter of them repeats of one point; leaves of at most 64. A range above 64 is
+	// halved, so every leaf holds 32 to 64 points (1000 -> 500 -> 250 -> 125 -> 62 or 63), and the leaves
+	// are a permutation of the points in order.
+	enum { N = 1000, D = 2, LEAF = 64 };
+	static float x[N * D];
+	uint64_t st = 7;
+	for (int i = 0; i < N * D; i++) {
+		x[i] = i % 4 == 0 ? 0.5f : (float)lcg01(&st);
+	}
+	int64_t idx[N], starts[N + 1], seen[N] = {0};
+	for (int i = 0; i < N; i++) {
+		idx[i] = i;
+	}
+	int64_t leaves = emeans_kd_order((emeans_coords) {x, NULL, D}, idx, N, LEAF, NULL, NULL, starts);
+	CHECK(leaves == 16 && leaves <= emeans_kd_max_leaves(N, LEAF), "%lld leaves", (long long)leaves);
+	CHECK(starts[0] == 0 && starts[leaves] == N, "leaf bounds");
+	for (int64_t b = 0; b < leaves; b++) {
+		int64_t m = starts[b + 1] - starts[b];
+		CHECK(m >= 32 && m <= LEAF, "leaf %lld holds %lld", (long long)b, (long long)m);
+	}
+	for (int i = 0; i < N; i++) {
+		seen[idx[i]]++;
+	}
+	int dup = 0;
+	for (int i = 0; i < N; i++) {
+		dup += seen[i] != 1;
+	}
+	CHECK(dup == 0, "not a permutation: %d", dup);
+	// Node slots: 1000 > 64 for depths 0..3 (1000, 500, 250, 125), so 2^4 = 16; at most leaf points, 1.
+	CHECK(emeans_kd_nodes(N, LEAF) == 16 && emeans_kd_nodes(64, LEAF) == 1, "node slots");
+	CHECK(emeans_kd_max_leaves(64, LEAF) == 1 && emeans_kd_max_leaves(1000, LEAF) == 31, "leaf bound");
+}
+
+// Points along a steep V, in the order of x: y = 4 |x - 0.5| spreads over [0, 2] against x's [0, 1), so the root
+// splits on y. The first and last points of a range are the highest and the middle one the lowest, so a median of
+// those three is the maximum in every round, and the selection was quadratic: 4.8 s for 200,000 points on a
+// release build. With hashed positions it takes milliseconds; 2 s of CPU leaves room for the sanitizers.
+static void test_kd_order_v(void) {
+	enum { N = 200000, D = 2, LEAF = 64 };
+	double *x = malloc(sizeof(double) * N * D);
+	int64_t *idx = malloc(sizeof(int64_t) * N);
+	int64_t nodes = emeans_kd_nodes(N, LEAF);
+	int8_t *axis = malloc((size_t)nodes + 1);
+	double *split = malloc(sizeof(double) * (size_t)(nodes + 1));
+	for (int i = 0; i < N; i++) {
+		x[i * D] = (double)i / N;
+		x[i * D + 1] = 4.0 * fabs((double)i / N - 0.5);
+		idx[i] = i;
+	}
+	clock_t start = clock();
+	emeans_kd_order((emeans_coords) {NULL, x, D}, idx, N, LEAF, axis, split, NULL);
+	double cpu = (double)(clock() - start) / CLOCKS_PER_SEC;
+	CHECK(cpu < 2.0, "kd order of %d points on a V took %.2f s of CPU", N, cpu);
+	// The root splits at the median along y: no point of the first half above the split, none of the second below.
+	int bad = axis[1] != 1;
+	for (int i = 0; i < N; i++) {
+		double y = x[idx[i] * D + 1];
+		bad += i < N / 2 ? y > split[1] : y < split[1];
+	}
+	CHECK(bad == 0, "root split on axis %d: %d points on the wrong side", axis[1], bad);
+	free(x);
+	free(idx);
+	free(axis);
+	free(split);
+}
+
+static int64_t brute_nearest(const double *c, int64_t k, int64_t d, const double *q) {
+	int64_t best = 0;
+	double best_d = INFINITY;
+	for (int64_t j = 0; j < k; j++) {
+		double dist = emeans_sq_dist_d(q, c + j * d, d);
+		if (dist < best_d) {
+			best_d = dist;
+			best = j;
+		}
+	}
+	return best;
+}
+
+// The tree against a scan of every centroid, on queries at random, on centroids themselves and halfway
+// between two (exact ties), with repeated centroids (ties again): the same label every time.
+static int64_t kdtree_disagreements(int64_t k, int64_t d, uint64_t seed) {
+	static double c[2000 * 3];
+	uint64_t st = seed;
+	for (int64_t i = 0; i < k * d; i++) {
+		c[i] = i % 7 == 0 && i >= d ? c[i - d] : floor(lcg01(&st) * 64.0) / 4.0; // a grid: many ties
+	}
+	emeans_kdtree t;
+	char err[EMEANS_ERR_LEN];
+	if (emeans_kdtree_build(&t, c, k, d, err)) {
+		return -1;
+	}
+	int64_t bad = 0;
+	for (int64_t i = 0; i < 3000; i++) {
+		double q[3];
+		int64_t a = (int64_t)(lcg01(&st) * (double)k), b = (int64_t)(lcg01(&st) * (double)k);
+		for (int64_t u = 0; u < d; u++) {
+			q[u] = i % 3 == 0 ? lcg01(&st) * 16.0 : i % 3 == 1 ? c[a * d + u] : 0.5 * (c[a * d + u] + c[b * d + u]);
+		}
+		bad += emeans_kdtree_nearest(&t, q) != brute_nearest(c, k, d, q);
+	}
+	emeans_kdtree_free(&t);
+	return bad;
+}
+
+static void test_kdtree_nearest(void) {
+	const int64_t ks[] = {1, 5, 8, 9, 100, 2000};
+	for (int i = 0; i < 6; i++) {
+		for (int64_t d = 2; d <= 3; d++) {
+			int64_t bad = kdtree_disagreements(ks[i], d, (uint64_t)(11 * i + d));
+			CHECK(bad == 0, "k %lld d %lld: %lld labels differ from the scan", (long long)ks[i], (long long)d,
+			      (long long)bad);
+		}
+	}
+	// Out of memory: each of the three allocations in turn fails and is reported, nothing leaks.
+	double c[6] = {0, 0, 1, 1, 2, 2};
+	for (long fail_at = 1; fail_at <= 3; fail_at++) {
+		emeans_kdtree t;
+		char err[EMEANS_ERR_LEN] = "";
+		emeans_fail_countdown = fail_at;
+		CHECK(emeans_kdtree_build(&t, c, 3, 2, err) == 1 && strstr(err, "out of memory"), "allocation %ld", fail_at);
+	}
+	emeans_fail_countdown = 0;
+}
+
+// The blocks against a pass over all rows: after each of 60 centroids (rows, and points between rows),
+// every row's min_dist, kept by row, is exactly what the pass computes with emeans_sq_dist and '<', and every chunk
+// (16 rows here) with a row whose min_dist changed is flagged and listed once.
+static int64_t seed_blocks_disagreements(int64_t d, uint64_t seed) {
+	enum { N = 3000, J = 60 };
+	static float x[N * 3], c[3];
+	static int64_t order[N], start[N + 1];
+	enum { CHUNK = 16, CHUNKS = (N + CHUNK - 1) / CHUNK };
+	static double min_dist[N], mx[N], ref[N];
+	static float box[2 * 3 * N];
+	static uint8_t dirty[CHUNKS];
+	static int64_t touched[CHUNKS];
+	memset(dirty, 0, sizeof(dirty));
+	uint64_t st = seed;
+	for (int64_t i = 0; i < N * d; i++) {
+		x[i] = i % 5 == 0 && i >= d ? x[i - d] : (float)(floor(lcg01(&st) * 4.0) * 10.0 + lcg01(&st));
+	}
+	emeans_seed_blocks sb = {.x = x, .n = N, .d = d, .order = order, .start = start, .min_dist = min_dist, .max = mx,
+	                         .box = box, .chunk_rows = CHUNK, .dirty = dirty, .touched = touched};
+	emeans_seed_blocks_prepare(&sb);
+	int64_t bad = sb.blocks > emeans_seed_blocks_room(N);
+	for (int64_t j = 0; j < J; j++) {
+		int64_t r = (int64_t)(lcg01(&st) * N);
+		for (int64_t t = 0; t < d; t++) {
+			c[t] = j % 2 ? x[r * d + t] : (float)(lcg01(&st) * 40.0);
+		}
+		emeans_seed_blocks_update(&sb, c, j == 0);
+		for (int64_t i = 0; i < N; i++) {
+			double dist = emeans_sq_dist(x + i * d, c, d);
+			int changed = j == 0 || dist < ref[i];
+			ref[i] = changed ? dist : ref[i];
+			bad += min_dist[i] != ref[i];
+			bad += changed && !dirty[i / CHUNK]; // a chunk left out would keep a stale sum
+		}
+		bad += sb.n_touched > CHUNKS;
+		for (int64_t t = 0; t < sb.n_touched; t++) {
+			bad += !dirty[touched[t]];
+			dirty[touched[t]] = 0;
+		}
+		for (int64_t c2 = 0; c2 < CHUNKS; c2++) {
+			bad += dirty[c2]; // every flagged chunk is on the list
+		}
+		sb.n_touched = 0;
+	}
+	return bad;
+}
+
+// emeans_draw_chunk over chunk sums 0, 2 and 3 (total 5): a target in (0, 2] lands in chunk 1 and keeps its value,
+// one in (2, 5] lands in chunk 2 less 2; past the total (rounding), the last chunk with weight, 2, and a target of
+// infinity, which takes that chunk's last row with weight. Chunk 0, with no weight, is never the answer.
+static void test_draw_chunk(void) {
+	const double sums[3] = {0, 2, 3};
+	double t = 1e-300;
+	CHECK(emeans_draw_chunk(sums, 3, &t) == 1 && t == 1e-300, "first chunk with weight");
+	t = 2;
+	CHECK(emeans_draw_chunk(sums, 3, &t) == 1 && t == 2, "the end of chunk 1");
+	t = 2.5;
+	CHECK(emeans_draw_chunk(sums, 3, &t) == 2 && t == 0.5, "chunk 2: 2.5 - 2 = %g", t);
+	t = 6;
+	CHECK(emeans_draw_chunk(sums, 3, &t) == 2 && isinf(t), "past the total");
+	const double tail[2] = {4, 0};
+	t = 5;
+	CHECK(emeans_draw_chunk(tail, 2, &t) == 0 && isinf(t), "the last chunk with weight is not the last chunk");
+	CHECK(emeans_draw_chunks(0) == 0 && emeans_draw_chunks(64) == 1 && emeans_draw_chunks(65) == 2, "chunk count");
+}
+
+static void test_seed_blocks(void) {
+	for (int64_t d = 1; d <= 3; d++) {
+		int64_t bad = seed_blocks_disagreements(d, (uint64_t)(5 + d));
+		CHECK(bad == 0, "d %lld: %lld min_dist values differ from a full pass", (long long)d, (long long)bad);
+	}
+}
+
+// emeans_seed_blocks_prepare stops when asked: on a range of 65,536 rows or more before it is split (the root of 70,000
+// rows here, so no leaf is cut), and while the boxes are drawn (at block 0, for 100 rows). The blocks are then marked
+// stopped.
+static int always(void *ctx) {
+	(void)ctx;
+	return 1;
+}
+
+static void test_seed_blocks_interrupted(void) {
+	enum { N = 70000 };
+	static float x[N * 2];
+	static int64_t order[N], start[N + 1];
+	static double min_dist[N], mx[N];
+	static float box[2 * 2 * N];
+	static uint8_t dirty[N];
+	static int64_t touched[N];
+	uint64_t st = 9;
+	for (int i = 0; i < N * 2; i++) {
+		x[i] = (float)lcg01(&st);
+	}
+	emeans_seed_blocks big = {.x = x, .n = N, .d = 2, .order = order, .start = start, .min_dist = min_dist,
+	                          .max = mx, .box = box, .chunk_rows = 64, .dirty = dirty, .touched = touched,
+	                          .interrupted = always};
+	emeans_seed_blocks_prepare(&big);
+	CHECK(big.stopped && big.blocks == 0, "70,000 rows: stopped %d, %lld blocks", big.stopped, (long long)big.blocks);
+	emeans_seed_blocks small = {.x = x, .n = 100, .d = 2, .order = order, .start = start, .min_dist = min_dist,
+	                          .max = mx, .box = box, .chunk_rows = 64, .dirty = dirty, .touched = touched,
+	                          .interrupted = always};
+	emeans_seed_blocks_prepare(&small);
+	CHECK(small.stopped, "100 rows: not stopped while boxing");
+	emeans_seed_blocks never = {.x = x, .n = 100, .d = 2, .order = order, .start = start, .min_dist = min_dist,
+	                          .max = mx, .box = box, .chunk_rows = 64, .dirty = dirty, .touched = touched,
+	                          .interrupted = NULL};
+	emeans_seed_blocks_prepare(&never);
+	CHECK(!never.stopped && never.blocks == 2, "no callback: %lld blocks", (long long)never.blocks);
+	// The fit on blocks (d = 2, k = 128 >= SEED_BLOCKS_MIN_K) returns EMEANS_INTERRUPTED: 1,000 rows (fit_result
+	// holds 8,192 labels), so the order completes and the boxes stop at block 0.
+	emeans_params p;
+	emeans_default_params(&p);
+	p.kmeans_plus_plus = 1;
+	p.nepochs = 1;
+	p.interrupted = always;
+	static fit_result r;
+	CHECK(fit(x, 1000, 2, 128, &p, &r) == EMEANS_INTERRUPTED, "fit on blocks: %s", r.err);
+}
+
+static int cmp_float2(const void *a, const void *b) {
+	const float *u = a, *v = b;
+	return u[0] != v[0] ? (u[0] < v[0] ? -1 : 1) : (u[1] < v[1] ? -1 : u[1] > v[1]);
+}
+
+static void test_kmeans_plus_plus_blocks(void) {
+	// k = n distinct points in the plane, over many blocks of the kd order: a chosen point has min_dist 0
+	// and cannot be drawn again, so k-means++ picks every point once, unless a block was wrongly left
+	// stale. One Lloyd step (one batch of all rows, alpha0 = 1) then keeps each centroid on its own point,
+	// its nearest. So the sorted centroids are the sorted points, for every seed.
+	enum { N = 600, D = 2 };
+	static float x[N * D], cx[N * D];
+	for (int i = 0; i < N; i++) {
+		x[2 * i] = (float)(i % 30) + 0.25f * (float)(i % 7);
+		x[2 * i + 1] = (float)(i / 30) * 1.5f;
+	}
+	memcpy(cx, x, sizeof(x));
+	qsort(cx, N, 2 * sizeof(float), cmp_float2);
+	emeans_params p;
+	emeans_default_params(&p);
+	p.kmeans_plus_plus = 1;
+	p.nepochs = 1;
+	p.batch_size = N;
+	p.alpha0 = 1;
+	static fit_result r;
+	for (uint32_t seed = 1; seed <= 3; seed++) {
+		p.seed = seed;
+		CHECK(fit(x, N, D, N, &p, &r) == EMEANS_OK, "%s", r.err);
+		qsort(r.centroids, N, 2 * sizeof(float), cmp_float2);
+		CHECK(memcmp(r.centroids, cx, sizeof(cx)) == 0, "seed %u: k-means++ did not pick every point once", seed);
+	}
+	// Four blobs 1000 apart with spread 1, 150 points each, k = 4: once one blob has a centroid, its points
+	// weigh at most 150 * 2 against 150 * 1000^2 for each other blob, so the seeds land in four blobs (the
+	// chance of a repeat is below 1e-5 per draw) and the centroids end on the blob centres.
+	enum { M = 600 };
+	static float y[M * D];
+	uint64_t st = 3;
+	for (int i = 0; i < M; i++) {
+		y[2 * i] = (float)(1000 * (i % 2)) + (float)lcg01(&st);
+		y[2 * i + 1] = (float)(1000 * ((i / 2) % 2)) + (float)lcg01(&st);
+	}
+	int found = 0;
+	for (uint32_t seed = 0; seed < 10; seed++) {
+		p.seed = seed;
+		CHECK(fit(y, M, D, 4, &p, &r) == EMEANS_OK, "%s", r.err);
+		int corners = 0;
+		for (int j = 0; j < 4; j++) {
+			float cxj = r.centroids[2 * j], cyj = r.centroids[2 * j + 1];
+			corners |= 1 << ((cxj > 500) + 2 * (cyj > 500));
+		}
+		found += corners == 15;
+	}
+	CHECK(found == 10, "one centroid per blob for %d of 10 seeds", found);
+}
+
+static void test_kmeans_plus_plus_wide(void) {
+	// Above three dimensions k-means++ keeps the full pass over the rows: the far point of
+	// test_kmeans_plus_plus in four dimensions (the other two zero), centroids 0.4 and 100 for every seed.
+	float x[40] = {0};
+	for (int i = 0; i < 9; i++) {
+		x[4 * i] = 0.1f * (float)i;
+	}
+	x[36] = 100;
+	emeans_params p;
+	emeans_default_params(&p);
+	p.kmeans_plus_plus = 1;
+	p.nepochs = 1;
+	p.batch_size = 10;
+	p.alpha0 = 1;
+	int separated = 0;
+	for (uint32_t seed = 0; seed < 20; seed++) {
+		fit_result r;
+		p.seed = seed;
+		CHECK(fit(x, 10, 4, 2, &p, &r) == EMEANS_OK, "%s", r.err);
+		float lo = fminf(r.centroids[0], r.centroids[4]), hi = fmaxf(r.centroids[0], r.centroids[4]);
+		separated += fabsf(lo - 0.4f) < 1e-5f && hi == 100.0f;
+	}
+	CHECK(separated == 20, "k-means++ separated the far point for %d of 20 seeds", separated);
+}
+
 // A caller's allocator: emeans_fit takes its workspace from it, returns it, and passes its error on. The
 // allocator hands out garbage-filled memory, so the result matching calloc's shows the fit zeroes it.
 typedef struct {
@@ -1297,6 +1634,10 @@ static void test_external_matches_fit(void) {
 	check_external(x, N, D, 4, &p, "one and a half");
 	p.nepochs = 2;
 	check_external(x, 1, D, 1, &p, "one row");
+	// Points: emeans_fit seeds d <= 3 at k >= SEED_BLOCKS_MIN_K (128) on blocks of a kd order, the external fit with
+	// the full pass; the blocks keep min_dist by row and draw from it in row order, so the seeds are the same.
+	check_external(x, N * D / 2, 2, 128, &p, "points, d = 2, k = 128 (seeding on blocks)");
+	check_external(x, N * D / 3, 3, 200, &p, "points, d = 3, k = 200 (seeding on blocks)");
 	// Few distinct rows, and zeros of both signs, which compare equal: the merges must keep the source's order. The
 	// draws fall back to uniform ones once every row lies on a centroid (k is above the 2 distinct rows), and without
 	// revival the centroids that get no rows stay the rows drawn, signs of zero included.
@@ -1682,6 +2023,14 @@ int main(void) {
 	test_kmeans_plus_plus();
 	test_sq_dist_gather();
 	test_kmeans_plus_plus_threads();
+	test_kd_order();
+	test_kd_order_v();
+	test_kdtree_nearest();
+	test_draw_chunk();
+	test_seed_blocks();
+	test_kmeans_plus_plus_blocks();
+	test_kmeans_plus_plus_wide();
+	test_seed_blocks_interrupted();
 	test_normalize();
 	test_fit_spherical();
 	test_stream_matches_fit();
