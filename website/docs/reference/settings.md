@@ -66,13 +66,17 @@ the limit at once fails with DuckDB's out-of-memory error instead of taking the 
 
 - **`emeans()` and `emeans_spherical()`** keep the whole input as float32 (n × d × 4 bytes) for the fit,
   plus about 16 bytes per row of workspace, so the set must fit in memory twice.
-- **`emeans_agg`'s** points can be written to `temp_directory` between calls when they do not fit: 2,000
+- **`emeans_agg`** collects its points in blocks that can be written to `temp_directory`: 2,000
   groups of 50,000 2-D points (1.6 GB of state) ran under `memory_limit = '500MB'` at a peak RSS of
-  730–910 MB.
+  730–910 MB. The fit of a group asks DuckDB for memory first, as DuckDB's sorts and joins do, so it keeps to
+  `memory_limit`, `operator_memory_limit` and what other operators use. If it does not get enough, it keeps its rows
+  on disk too. The result is the same either way. What must fit in memory is one batch (B × d floats), the centroids
+  and 8 bytes per row. One million 128-d vectors (512 MB), k = 16, two epochs: 0.6 s in memory, 5.5 s under
+  `memory_limit = '200MB'` on 4 threads. At large k it costs more, as k-means++ reads the rows once per centroid.
 - **`emeans_stream`** holds a batch (B × d floats) and the centroids, and DuckDB's sort spills each pass.
   See [Streaming](../functions/stream.md#memory).
-- The window forms (`emeans_agg(...) OVER`, `emeans_cluster_id`) keep a partition's rows pinned, as
-  DuckDB's window operator does, so they do not spill like the `GROUP BY` form.
+- The window forms (`emeans_agg(...) OVER`, `emeans_cluster_id`) fit in the same way, but DuckDB's window operator
+  keeps a partition's rows in memory, and so does `emeans_cluster_id`, so they do not spill like the `GROUP BY` form.
 
 ## Inputs
 

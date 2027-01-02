@@ -6,7 +6,9 @@
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
+#include "duckdb/storage/temporary_memory_manager.hpp"
 
 #include "emeans_mem.hpp"
 
@@ -27,8 +29,9 @@ struct emeans_block {
 	emeans_block *next = nullptr;
 };
 
-// Blocks of one query, on a list through the blocks.
-class BlockList {
+// Blocks of one query, on a list through the blocks. Aligned, so that lists side by side do not share a cache line:
+// 128 bytes, the line of Apple silicon.
+class alignas(128) BlockList {
 public:
 	void Add(emeans_block *b) {
 		std::lock_guard<std::mutex> guard(lock);
@@ -64,7 +67,6 @@ public:
 private:
 	std::mutex lock;
 	emeans_block *first = nullptr;
-	char padding[128]; // keeps the next list's lock off this one's cache line
 };
 
 // The blocks of the connection's running query. DuckDB calls QueryEnd once the query's tasks have finished, so no
@@ -179,4 +181,58 @@ static void release_workspace(void *ctx, void *handle) {
 
 extern "C" emeans_allocator emeans_mem_allocator(emeans_mem *mem) {
 	return emeans_allocator {alloc_workspace, release_workspace, mem};
+}
+
+extern "C" size_t emeans_mem_block_bytes(emeans_mem *mem) {
+	return reinterpret_cast<duckdb::BufferManager *>(mem)->GetBlockSize();
+}
+
+static void *store_pin(void *, void *handle, char *err) {
+	auto b = static_cast<emeans_block *>(handle);
+	return emeans_block_pin(b, err) ? nullptr : emeans_block_data(b);
+}
+
+static void store_unpin(void *, void *handle) {
+	emeans_block_unpin(static_cast<emeans_block *>(handle));
+}
+
+extern "C" emeans_store emeans_mem_store(emeans_mem *mem) {
+	return emeans_store {alloc_workspace, store_pin, store_unpin, release_workspace, emeans_mem_block_bytes(mem), mem};
+}
+
+struct emeans_reservation {
+	duckdb::unique_ptr<duckdb::TemporaryMemoryState> state;
+};
+
+// Below this a fit does not ask.
+static constexpr double SMALL_REQUEST = 1 << 20;
+
+static emeans_grant Reserve(duckdb::ClientContext &context, double bytes, double least) {
+	const bool force = duckdb::Settings::Get<duckdb::DebugForceExternalSetting>(context);
+	if (!force && bytes < SMALL_REQUEST) {
+		return emeans_grant {nullptr, 1, bytes};
+	}
+	auto state = duckdb::TemporaryMemoryManager::Get(context).Register(context);
+	const auto wanted = duckdb::LossyNumericCast<duckdb::idx_t>(bytes);
+	state->SetMinimumReservation(duckdb::LossyNumericCast<duckdb::idx_t>(least));
+	state->SetRemainingSizeAndUpdateReservation(context, wanted);
+	const auto granted = state->GetReservation();
+	auto held = duckdb::make_uniq<emeans_reservation>();
+	held->state = std::move(state);
+	return emeans_grant {held.release(), !force && granted >= wanted, static_cast<double>(granted)};
+}
+
+// If asking itself fails, the fit goes on as if it had not asked: an allocation past the limit still fails.
+extern "C" emeans_grant emeans_reserve(void *query, double bytes, double least) {
+	try {
+		if (query) {
+			return Reserve(*static_cast<duckdb::ClientContext *>(query), bytes, least);
+		}
+	} catch (std::exception &) {
+	}
+	return emeans_grant {nullptr, 1, bytes};
+}
+
+extern "C" void emeans_reservation_free(emeans_reservation *held) {
+	delete held;
 }

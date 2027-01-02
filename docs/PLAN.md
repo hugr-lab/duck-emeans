@@ -120,8 +120,10 @@ Stages, each with every SQL test passing:
 2. Spilling memory (done): the input copy, the fit's workspace and the aggregate's points in
    `BufferManager` blocks (`src/include/emeans_mem.h`, `src/cpp/emeans_mem.cpp`). An aggregate state's
    block is pinned only inside a callback, so between callbacks it can go to `temp_directory`.
-   `test/sql/emeans_memory.test` runs a `GROUP BY` whose states exceed `memory_limit` and checks that a
-   block above the limit fails with DuckDB's error.
+   `test/sql/emeans_memory.test` runs a `GROUP BY` whose states exceed `memory_limit`, and a single group that does.
+   Since #61 the aggregate's fit spills as well: it asks DuckDB's `TemporaryMemoryManager` (`emeans_reserve`), and
+   without enough memory runs `emeans_fit_external` (`src/core/external.c`), an external sort, k-means++ over
+   blocks and passes fed to the core's stream, to the same bits (`test/sql/emeans_agg_external.test`).
 3. `emeans_cluster_id(geom, k) OVER (...)` (done): the per-row id in one call, compared again with
    PostGIS (docs/POSTGIS.md). It is a DuckDB `WindowFunction` (`src/cpp/emeans_window.cpp`), like
    `ntile`: it asks for the partition bounds, puts its arguments in the window's collection, and fits

@@ -117,6 +117,44 @@ reaches the C code through DuckDB's cast to FLOAT[] (`ArrayToList`), which these
 Results are the same to the byte. `SET preserve_insertion_order = false` made no difference to time or
 peak memory for `emeans_agg` (a single aggregate row keeps no order).
 
+`emeans_agg` kept every value of a vector as a double, though the list reader gives float32 values (DOUBLE
+lists included) and the fit takes float32: since 2026-12-31 vectors are stored as those floats, and points
+stay in double. Measured on 31 December 2026 on the same machine, 18 threads, k = 256, best of 3 alternating
+runs, main at e722c6d against this change, on a loaded machine (load average 10 to 30):
+
+| call | n × d | before | after | peak RSS before | after |
+|---|---|---:|---:|---:|---:|
+| `emeans_agg`, FLOAT[128] | 1,000,000 × 128 | 4.13 s | 3.74 s | 3.26 GB | 2.26 GB |
+| `emeans_agg`, DOUBLE[] | 1,000,000 × 128 | 4.70 s | 5.39 s | 3.30 GB | 2.29 GB |
+| `emeans_agg`, FLOAT[] | 1,000,000 × 16 | 1.78 s | 1.66 s | 0.69 GB | 0.57 GB |
+| `emeans_cluster_id`, FLOAT[128] | 1,000,000 × 128 | 5.16 s | 4.92 s | 3.90 GB | 3.39 GB |
+
+The times are within the load's noise (the DOUBLE[] row is one run each); points do not change. With
+`memory_limit = '1.5GB'` the FLOAT[128] aggregate now peaks at 2.28 GB resident instead of 3.26 GB; at 1 GB it
+still failed in finalize, which held the stored points, the float32 matrix and the matrix's sort buffer at
+once (the next section). Results are the same to the byte.
+
+## A fit that does not fit in memory (`emeans_agg`)
+
+Since 2 January 2027 `emeans_agg` asks DuckDB for the memory of its fit and, when it does not get it, keeps its rows in
+blocks that go to `temp_directory`. 1,000,000 × 128 FLOAT (512 MB) from a database file, two epochs, Apple M4 Max,
+16 threads unless said, single runs; "before" is main at aa259f4 with the float32 states of #59. Every result is
+the same to the byte.
+
+| k | memory_limit | before | after | peak RSS before | after | temp files |
+|---:|---|---:|---:|---:|---:|---:|
+| 16 | 40 GB | 0.64 s | 0.63 s | 2.33 GB | 1.82 GB | 0 |
+| 16 | 1 GB | out of memory | 2.6 s | | 1.48 GB | 0.25 GB |
+| 16 | 200 MB, 4 threads | out of memory | 5.5 s | | 0.41 GB | 0.87 GB |
+| 16 | 120 MB, 2 threads | out of memory | 9.9 s | | 0.26 GB | 0.94 GB |
+| 256 | 40 GB | 1.82 s | 1.67 s | 2.33 GB | 1.83 GB | 0 |
+| 256 | 400 MB | not run | 9.5 s | | 0.70 GB | 0.69 GB |
+
+5,000,000 points on the sphere, k = 64: 4.2 s before and after without a limit; under 200 MB out of memory before, 4.3 s
+after. In memory the peak is lower because the points are no longer in one block that doubles. The operating system's
+file cache held the temp files here; a set much larger than the machine's memory has not been measured, and there
+k-means++, which may read all rows once per centroid, will cost more.
+
 ## k-means++ seeding (`emeans_agg`, `emeans_cluster_id`)
 
 The aggregate and the window function start from k-means++ seeds, which take one pass over the rows per
@@ -159,6 +197,9 @@ through BLAS), which changes the seeds.
 
 ### Performance history
 
+- 2026-12-31, `emeans_agg` and `emeans_cluster_id` store vectors as float32, not double: 1,000,000 × 128,
+  18 threads, peak RSS 3.26 → 2.26 GB for the aggregate and 3.90 → 3.39 GB for the window function (table in
+  "Reading the input and combining"). Same results to the bit.
 - 2026-12-29, the step after the assignment (per-cluster sums, closing sums, EMA update) split by ranges of
   clusters, each part adding its clusters' rows in row order: 1,000,000 × 128, k = 256, 18 threads,
   alternating runs against the previous build, best of 5, on a loaded machine (load average 13 to 32):

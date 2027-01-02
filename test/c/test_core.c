@@ -5,6 +5,7 @@
 #include "assign.h"
 #include "emeans.h"
 #include "emeans_alloc.h"
+#include "external.h"
 #include "geo.h"
 #include "parallel.h"
 #include "recipe.h"
@@ -12,6 +13,7 @@
 #include "spatial.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1475,6 +1477,291 @@ static void test_stream_interrupted(void) {
 }
 
 //===--------------------------------------------------------------------===//
+// emeans_fit_external
+//===--------------------------------------------------------------------===//
+
+// A store whose blocks move whenever they are unpinned, the old bytes overwritten and freed, so a pointer kept over
+// an unpin reads garbage (or is caught by ASan). It counts the pinned bytes and can fail its n-th alloc or pin.
+typedef struct {
+	char *data;
+	size_t bytes;
+	int pins;
+} moving_block;
+
+typedef struct {
+	_Atomic int64_t pinned, peak; // bytes
+	_Atomic int64_t live;         // blocks
+	_Atomic int64_t calls;        // of alloc and pin
+	int64_t fail_at;              // > 0: that call fails
+} moving_store;
+
+static int moving_fails(moving_store *m, char *err) {
+	if (++m->calls == m->fail_at) {
+		snprintf(err, EMEANS_ERR_LEN, "no block for you");
+		return 1;
+	}
+	return 0;
+}
+
+static void *moving_pinned(moving_store *m, moving_block *b) {
+	if (b->pins++ == 0) {
+		int64_t now = m->pinned += (int64_t)b->bytes;
+		m->peak = now > m->peak ? now : m->peak;
+	}
+	return b->data;
+}
+
+static void *moving_alloc(void *ctx, size_t bytes, void **handle, char *err) {
+	if (moving_fails(ctx, err)) {
+		return NULL;
+	}
+	moving_block *b = malloc(sizeof(*b));
+	*b = (moving_block) {malloc(bytes), bytes, 0};
+	memset(b->data, 0xAB, bytes); // not zeroed: nothing may rely on it
+	*handle = b;
+	((moving_store *)ctx)->live++;
+	return moving_pinned(ctx, b);
+}
+
+static void *moving_pin(void *ctx, void *handle, char *err) {
+	return moving_fails(ctx, err) ? NULL : moving_pinned(ctx, handle);
+}
+
+static void moving_unpin(void *ctx, void *handle) {
+	moving_store *m = ctx;
+	moving_block *b = handle;
+	CHECK(b->pins > 0, "unpinned a block that is not pinned");
+	if (--b->pins == 0) {
+		char *moved = malloc(b->bytes);
+		memcpy(moved, b->data, b->bytes);
+		memset(b->data, 0xCD, b->bytes);
+		free(b->data);
+		b->data = moved;
+		m->pinned -= (int64_t)b->bytes;
+	}
+}
+
+static void moving_release(void *ctx, void *handle) {
+	moving_store *m = ctx;
+	moving_block *b = handle;
+	m->pinned -= b->pins > 0 ? (int64_t)b->bytes : 0;
+	m->live--;
+	free(b->data);
+	free(b);
+}
+
+// The rows of x in pieces of at most `piece`; fails once `fail_after` rows are out (when > 0).
+typedef struct {
+	const float *x;
+	int64_t n, d, piece, at, fail_after;
+} array_source;
+
+static int array_next(void *ctx, float *rows, int64_t max, int64_t *count, char *err) {
+	array_source *a = ctx;
+	if (a->fail_after > 0 && a->at >= a->fail_after) {
+		return emeans_error(err, "the rows are gone");
+	}
+	int64_t left = a->n - a->at, c = max < a->piece ? max : a->piece;
+	*count = c < left ? c : left;
+	memcpy(rows, a->x + a->at * a->d, sizeof(float) * (size_t)(*count * a->d));
+	a->at += *count;
+	return 0;
+}
+
+typedef struct {
+	size_t block_bytes;
+	double budget;
+	int64_t fail_at;
+	moving_store store; // as the fit left it
+} external_setup;
+
+static int external(const float *x, int64_t n, int64_t d, int64_t k, const emeans_params *p, external_setup *e,
+                    fit_result *r) {
+	memset(&e->store, 0, sizeof(e->store));
+	e->store.fail_at = e->fail_at;
+	array_source a = {x, n, d, 7, 0, 0};
+	emeans_row_source source = {array_next, &a};
+	emeans_store st = {moving_alloc, moving_pin, moving_unpin, moving_release, e->block_bytes, &e->store};
+	r->out = (emeans_output) {r->centroids, NULL, r->obj, 0, {0}};
+	r->err[0] = '\0';
+	int rc = emeans_fit_external(&source, n, d, k, p, &st, e->budget, &r->out, r->err);
+	CHECK(e->store.live == 0 && e->store.pinned == 0, "%lld blocks left, %lld bytes pinned (rc %d: %s)",
+	      (long long)e->store.live, (long long)e->store.pinned, rc, r->err);
+	return rc;
+}
+
+// emeans_sort_rows, then emeans_fit.
+static int sorted_fit(const float *x, int64_t n, int64_t d, int64_t k, const emeans_params *p, fit_result *r) {
+	size_t bytes = sizeof(float) * (size_t)(n * d);
+	float *rows = malloc(bytes), *tmp = malloc(bytes);
+	memcpy(rows, x, bytes);
+	emeans_sort_rows(rows, tmp, n, d);
+	int rc = fit(rows, n, d, k, p, r);
+	free(rows);
+	free(tmp);
+	return rc;
+}
+
+static void check_external(const float *x, int64_t n, int64_t d, int64_t k, const emeans_params *p, const char *what) {
+	static fit_result f, e;
+	CHECK(sorted_fit(x, n, d, k, p, &f) == EMEANS_OK, "%s: %s", what, f.err);
+	// Blocks from less than a row to all rows; budgets from nothing (two rows to a block, merges two at a time) to
+	// everything (one run, one range).
+	const size_t blocks[] = {8, 256, 4096, 1 << 20};
+	const double budgets[] = {0, 20000, 1e9};
+	for (int b = 0; b < 4; b++) {
+		for (int m = 0; m < 3; m++) {
+			external_setup s = {blocks[b], budgets[m], 0, {0}};
+			CHECK(external(x, n, d, k, p, &s, &e) == EMEANS_OK, "%s: %s", what, e.err);
+			int same = memcmp(f.centroids, e.centroids, sizeof(float) * (size_t)(k * d)) == 0 &&
+			           memcmp(f.obj, e.obj, sizeof(double) * (size_t)f.out.recipe.n_passes) == 0 &&
+			           f.out.n_splits == e.out.n_splits &&
+			           memcmp(&f.out.recipe, &e.out.recipe, sizeof(emeans_recipe)) == 0;
+			CHECK(same, "%s: block %zu, budget %g: not emeans_fit's result", what, blocks[b], budgets[m]);
+		}
+	}
+}
+
+static void test_external_matches_fit(void) {
+	enum { N = 1000, D = 5 };
+	static float x[N * D];
+	make_blobs(x, N, D);
+	emeans_params p;
+	emeans_default_params(&p);
+	p.kmeans_plus_plus = 1;
+	p.nepochs = 2.5; // passes of 1000, 500 and 1000 rows
+	p.batch_size = 64;
+	check_external(x, N, D, 12, &p, "k-means++");
+	check_external(x, N * D, 1, 12, &p, "one dimension"); // the same numbers; a row is smaller than its seeding state
+	p.spherical = 1;
+	check_external(x, N, D, 7, &p, "spherical");
+	p.spherical = 0;
+	p.init = x;
+	check_external(x, N, D, 3, &p, "a given start");
+	p.init = NULL;
+	p.nepochs = 0.5;
+	check_external(x, N, D, 4, &p, "half a pass");
+	p.nepochs = 1.5; // passes of 500 and 1000 rows: the last one is the longest
+	check_external(x, N, D, 4, &p, "one and a half");
+	p.nepochs = 2;
+	check_external(x, 1, D, 1, &p, "one row");
+	// Few distinct rows, and zeros of both signs, which compare equal: the merges must keep the source's order. The
+	// draws fall back to uniform ones once every row lies on a centroid (k is above the 2 distinct rows), and without
+	// revival the centroids that get no rows stay the rows drawn, signs of zero included.
+	p.unused_threshold = 0;
+	for (int64_t i = 0; i < N * D; i++) {
+		x[i] = i % D < 3 ? (float)((i / D) * 7919 % 2) : ((i / D) * 31 % 5 < 2 ? -0.0f : 0.0f);
+	}
+	check_external(x, N, D, 10, &p, "repeated rows");
+}
+
+static void test_external_threads(void) {
+	// A seeding pass of 250,000 x 32 = 8e6 multiply-adds splits into two parts (4e6 each at least).
+	enum { N = 250000, D = 32, K = 3 };
+	float *x = malloc(sizeof(float) * N * D);
+	make_blobs(x, N, D);
+	emeans_params p;
+	emeans_default_params(&p);
+	p.kmeans_plus_plus = 1;
+	p.nepochs = 1;
+	static fit_result one, many;
+	external_setup s = {1 << 16, 4e6, 0, {0}};
+	CHECK(external(x, N, D, K, &p, &s, &one) == EMEANS_OK, "%s", one.err);
+	// The pinned bytes stay near what the header says: the batch (B x d floats and 12 bytes a row; B is at most
+	// 32768 here), 8 bytes a row, the budget, and the centroids' few kB. All rows are 32 MB.
+	double bound = (double)one.out.recipe.batch_size * (4 * D + 12) + 8.0 * N + 2 * 4e6;
+	CHECK((double)s.store.peak < bound && one.out.recipe.batch_size <= 32768, "%lld bytes pinned, bound %.0f",
+	      (long long)s.store.peak, bound);
+	p.threads = 4;
+	CHECK(external(x, N, D, K, &p, &s, &many) == EMEANS_OK, "%s", many.err);
+	CHECK(memcmp(one.centroids, many.centroids, sizeof(float) * K * D) == 0, "the same on 4 threads");
+	int calls = 0;
+	p.parallel = reverse_parts;
+	p.parallel_ctx = &calls;
+	CHECK(external(x, N, D, K, &p, &s, &many) == EMEANS_OK, "%s", many.err);
+	CHECK(calls > 0 && one.obj[0] == many.obj[0], "%d calls of the caller's scheduler", calls);
+	// A failure in a part of the seeding reaches the caller.
+	int64_t all = s.store.calls;
+	for (int64_t at = all / 50; at < all; at += all / 7) {
+		s.fail_at = at;
+		CHECK(external(x, N, D, K, &p, &s, &many) == EMEANS_OOM && strstr(many.err, "no block"), "%s", many.err);
+	}
+	free(x);
+}
+
+static void test_external_failures(void) {
+	enum { N = 60, D = 3, K = 4 };
+	float x[N * D];
+	make_blobs(x, N, D);
+	emeans_params p;
+	emeans_default_params(&p);
+	p.kmeans_plus_plus = 1;
+	p.nepochs = 1;
+	p.batch_size = 16;
+	static fit_result r;
+	external_setup s = {64, 500, 0, {0}};
+	CHECK(external(x, N, D, K, &p, &s, &r) == EMEANS_OK, "%s", r.err);
+	// Every alloc and pin of the store in turn, then every allocation of the core.
+	int64_t calls = s.store.calls;
+	for (s.fail_at = 1; s.fail_at <= calls; s.fail_at++) {
+		CHECK(external(x, N, D, K, &p, &s, &r) == EMEANS_OOM && strcmp(r.err, "no block for you") == 0,
+		      "call %lld: %s", (long long)s.fail_at, r.err);
+	}
+	s.fail_at = 0;
+	long at = 1;
+	for (int rc = EMEANS_OOM; rc == EMEANS_OOM && at < 1000; at++) {
+		emeans_fail_countdown = at;
+		rc = external(x, N, D, K, &p, &s, &r);
+		emeans_fail_countdown = 0;
+		CHECK(rc == EMEANS_OK || (rc == EMEANS_OOM && strstr(r.err, "out of memory")), "allocation %ld: %s", at,
+		      r.err);
+	}
+	CHECK(at > 10 && at < 1000, "%ld allocations", at);
+	// Interrupted at every ask in turn.
+	stop_counter never = {0, 1 << 30};
+	p.interrupted = stop_after;
+	p.interrupt_ctx = &never;
+	CHECK(external(x, N, D, K, &p, &s, &r) == EMEANS_OK, "%s", r.err);
+	for (int stop_at = 1; stop_at <= never.calls; stop_at++) {
+		stop_counter c = {0, stop_at};
+		p.interrupt_ctx = &c;
+		CHECK(external(x, N, D, K, &p, &s, &r) == EMEANS_INTERRUPTED && strcmp(r.err, "interrupted") == 0,
+		      "stop at %d: %s", stop_at, r.err);
+	}
+}
+
+static void test_external_errors(void) {
+	enum { N = 60, D = 3, K = 4 };
+	float x[N * D];
+	make_blobs(x, N, D);
+	emeans_params p;
+	emeans_default_params(&p);
+	static fit_result r;
+	external_setup s = {64, 500, 0, {0}};
+	CHECK(external(x, N, D, K, &p, &s, &r) == EMEANS_INVALID && strstr(r.err, "kmeans_plus_plus or init"), "%s", r.err);
+	p.kmeans_plus_plus = 1;
+	CHECK(external(x, N, D, N + 1, &p, &s, &r) == EMEANS_INVALID && strstr(r.err, "exceed"), "%s", r.err);
+	// 6 passes (5 and the seeding) x 60 rows x 4 x 3 = 4320.
+	p.max_work = 4319;
+	CHECK(external(x, N, D, K, &p, &s, &r) == EMEANS_BUDGET_EXCEEDED, "%s", r.err);
+	p.max_work = 4320;
+	CHECK(external(x, N, D, K, &p, &s, &r) == EMEANS_OK, "%s", r.err);
+	x[100] = NAN;
+	CHECK(external(x, N, D, K, &p, &s, &r) == EMEANS_INVALID && strstr(r.err, "NaN"), "%s", r.err);
+	moving_store m = {0};
+	emeans_store st = {moving_alloc, moving_pin, moving_unpin, moving_release, 64, &m};
+	array_source a = {x, 30, D, 7, 0, 0};
+	emeans_row_source source = {array_next, &a};
+	CHECK(emeans_fit_external(&source, N, D, K, &p, &st, 500, &r.out, r.err) == EMEANS_INVALID &&
+	          strstr(r.err, "fewer rows"),
+	      "%s", r.err);
+	a = (array_source) {x, N, D, 7, 0, 14};
+	CHECK(emeans_fit_external(&source, N, D, K, &p, &st, 500, &r.out, r.err) == EMEANS_OOM && strstr(r.err, "gone"),
+	      "%s", r.err);
+	CHECK(m.live == 0, "%lld blocks left", (long long)m.live);
+}
+
+//===--------------------------------------------------------------------===//
 // Step backends
 //===--------------------------------------------------------------------===//
 
@@ -1757,6 +2044,10 @@ int main(void) {
 	test_stream_errors();
 	test_stream_out_of_memory();
 	test_stream_interrupted();
+	test_external_matches_fit();
+	test_external_threads();
+	test_external_failures();
+	test_external_errors();
 	test_backend_deferred_matches_fit();
 	test_backend_stream();
 	test_backend_failure();

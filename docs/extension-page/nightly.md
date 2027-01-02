@@ -1,6 +1,7 @@
 ### Clusters in a moving window
 
 `emeans_agg` now works over a moving frame on any number of threads. In version 0.1.1 such a query can crash DuckDB.
+If the query fails, its memory is now free again at once, not only when the database is closed.
 
 ```sql
 -- 3 centres of the 500 positions around each one
@@ -10,6 +11,18 @@ SELECT truck, id,
     ROWS BETWEEN 250 PRECEDING
       AND 250 FOLLOWING).centroids AS centres
 FROM positions;
+```
+
+### Groups larger than memory
+
+If a group does not fit in memory, `emeans_agg` now works from disk, as the sorts and joins of DuckDB do. Version 0.1.1
+stops with an error. The result is the same with any limit.
+
+```sql
+SET memory_limit = '200MB';
+-- 1 million vectors of 128 dimensions: 512 MB
+SELECT emeans_agg(embedding, 16, 2).centroids
+FROM chunks;
 ```
 
 ### Large sets in less time

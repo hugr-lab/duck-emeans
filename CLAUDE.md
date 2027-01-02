@@ -63,6 +63,11 @@ Use `rtk` as a command prefix in this environment (see the user's global instruc
   full pass is faster). A bound only rules something out after lowering it by `EMEANS_BOUND_MARGIN`, so rounding
   never changes a label or a min_dist (test_kdtree_nearest, test_seed_blocks). Ordering the rows asks the query's
   interrupt callback on ranges of 65,536 rows or more.
+- `src/core/external.c` (`external.h`): `emeans_fit_external`, the fit with its rows in an `emeans_store`'s blocks, for
+  `emeans_agg` when `emeans_reserve` (DuckDB's `TemporaryMemoryManager`) does not grant a fit in memory. It must give
+  `emeans_fit`'s result to the bit, or the answer would depend on free memory: a change to the seeding, the
+  permutations or the sort in `emeans.c` or `geo.c` needs the same here. `SET debug_force_external = true` forces
+  it in SQL.
 - `src/core/geo.c`: WKB points, geographic CRSs, longitude/latitude to unit vectors, great-circle
   distance, the row sort. `src/functions/emeans_agg.c` (aggregate) and `emeans_geo.c`
   (`emeans_assign_point`) take the point as ANY: a GEOMETRY parameter would cast `GEOMETRY('OGC:CRS84')`
