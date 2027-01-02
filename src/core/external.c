@@ -771,10 +771,19 @@ static int alloc_lists(passes *ps) {
 	return EMEANS_OK;
 }
 
+// Not always the first one: 1.5 epochs are a pass over half the rows and then one over all.
+static int64_t longest_pass(const ext_fit *f) {
+	int64_t most = 0;
+	for (int64_t pass = 0; pass < f->recipe.n_passes; pass++) {
+		int64_t rows = emeans_pass_rows(f->n, f->p->nepochs, pass);
+		most = rows > most ? rows : most;
+	}
+	return most;
+}
+
 static int stream_passes(const ext_fit *f, emeans_stream *stream) {
 	passes ps = {.f = f, .stream = stream};
-	// The first pass is the longest one.
-	int64_t rows = emeans_stream_wanted(stream);
+	int64_t rows = longest_pass(f);
 	double room = f->budget - pass_bytes(f->n, f->d, f->k, &f->recipe);
 	ps.ranges = pick_ranges(rows, 4.0 * (double)f->d, room, (double)f->st->block_bytes);
 	ps.range = (rows + ps.ranges - 1) / ps.ranges;

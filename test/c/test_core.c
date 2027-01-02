@@ -1293,6 +1293,8 @@ static void test_external_matches_fit(void) {
 	p.init = NULL;
 	p.nepochs = 0.5;
 	check_external(x, N, D, 4, &p, "half a pass");
+	p.nepochs = 1.5; // passes of 500 and 1000 rows: the last one is the longest
+	check_external(x, N, D, 4, &p, "one and a half");
 	p.nepochs = 2;
 	check_external(x, 1, D, 1, &p, "one row");
 	// Few distinct rows, and zeros of both signs, which compare equal: the merges must keep the source's order. The
