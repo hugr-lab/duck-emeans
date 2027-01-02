@@ -14,6 +14,7 @@
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 
+#include "emeans_mem.hpp"
 #include "emeans_query.hpp"
 
 extern "C" {
@@ -92,7 +93,7 @@ unique_ptr<FunctionData> Bind(BindAggregateFunctionInput &input) {
 	emeans_settings settings;
 	emeans_settings_read(reinterpret_cast<duckdb_client_context>(&wrapper), &settings);
 	emeans_agg_context agg {reinterpret_cast<emeans_mem *>(&BufferManager::GetBufferManager(context)), settings.query,
-	                        settings.max_work, settings.threads, 0};
+	                        settings.max_work, settings.threads, 0, QueryBlocks(context)};
 	return make_uniq<AggBindData>(agg);
 }
 
@@ -130,8 +131,10 @@ void Update(Vector inputs[], AggregateInputData &aggr_input_data, idx_t input_co
 
 // Frees the states' points and leaves them empty, for a callback that is about to throw. A window aggregate's
 // frame states are destroyed only after a finalize that returns (WindowSegmentTreePart::Finalize; the naive
-// aggregator is the same), so on a throw nobody else frees their blocks, and they would stay allocated until the
-// database closes. Left empty, the states are harmless to the destructor of a caller that does run it.
+// aggregator is the same), so on a throw nobody else frees these states' blocks before the query ends. DuckDB fills
+// a chunk's frames in many updates and combines; what earlier ones left in states this call does not get is freed by
+// the blocks' owner at the end of the query (QueryBlocks). Left empty, the states are harmless to the destructor of a
+// caller that does run it.
 void Release(void **states, idx_t count) {
 	for (idx_t i = 0; i < count; i++) {
 		emeans_points_free(states[i]);
