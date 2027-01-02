@@ -1036,18 +1036,24 @@ static void test_kdtree_nearest(void) {
 }
 
 // The blocks against a pass over all rows: after each of 60 centroids (rows, and points between rows),
-// every row's min_dist is exactly what the pass computes with emeans_sq_dist and '<'.
+// every row's min_dist, kept by row, is exactly what the pass computes with emeans_sq_dist and '<', and every chunk
+// (16 rows here) with a row whose min_dist changed is flagged and listed once.
 static int64_t seed_blocks_disagreements(int64_t d, uint64_t seed) {
 	enum { N = 3000, J = 60 };
 	static float x[N * 3], c[3];
 	static int64_t order[N], start[N + 1];
-	static double min_dist[N], mx[N], sum[N], ref[N];
+	enum { CHUNK = 16, CHUNKS = (N + CHUNK - 1) / CHUNK };
+	static double min_dist[N], mx[N], ref[N];
 	static float box[2 * 3 * N];
+	static uint8_t dirty[CHUNKS];
+	static int64_t touched[CHUNKS];
+	memset(dirty, 0, sizeof(dirty));
 	uint64_t st = seed;
 	for (int64_t i = 0; i < N * d; i++) {
 		x[i] = i % 5 == 0 && i >= d ? x[i - d] : (float)(floor(lcg01(&st) * 4.0) * 10.0 + lcg01(&st));
 	}
-	emeans_seed_blocks sb = {x, N, d, order, start, min_dist, mx, sum, box, 0, NULL, NULL, 0};
+	emeans_seed_blocks sb = {.x = x, .n = N, .d = d, .order = order, .start = start, .min_dist = min_dist, .max = mx,
+	                         .box = box, .chunk_rows = CHUNK, .dirty = dirty, .touched = touched};
 	emeans_seed_blocks_prepare(&sb);
 	int64_t bad = sb.blocks > emeans_seed_blocks_room(N);
 	for (int64_t j = 0; j < J; j++) {
@@ -1055,16 +1061,44 @@ static int64_t seed_blocks_disagreements(int64_t d, uint64_t seed) {
 		for (int64_t t = 0; t < d; t++) {
 			c[t] = j % 2 ? x[r * d + t] : (float)(lcg01(&st) * 40.0);
 		}
-		double total = emeans_seed_blocks_update(&sb, c, j == 0), want = 0;
-		for (int64_t q = 0; q < N; q++) {
-			double dist = emeans_sq_dist(x + order[q] * d, c, d);
-			ref[q] = j == 0 || dist < ref[q] ? dist : ref[q];
-			bad += min_dist[q] != ref[q];
-			want += ref[q];
+		emeans_seed_blocks_update(&sb, c, j == 0);
+		for (int64_t i = 0; i < N; i++) {
+			double dist = emeans_sq_dist(x + i * d, c, d);
+			int changed = j == 0 || dist < ref[i];
+			ref[i] = changed ? dist : ref[i];
+			bad += min_dist[i] != ref[i];
+			bad += changed && !dirty[i / CHUNK]; // a chunk left out would keep a stale sum
 		}
-		bad += fabs(total - want) > 1e-9 * want;
+		bad += sb.n_touched > CHUNKS;
+		for (int64_t t = 0; t < sb.n_touched; t++) {
+			bad += !dirty[touched[t]];
+			dirty[touched[t]] = 0;
+		}
+		for (int64_t c2 = 0; c2 < CHUNKS; c2++) {
+			bad += dirty[c2]; // every flagged chunk is on the list
+		}
+		sb.n_touched = 0;
 	}
 	return bad;
+}
+
+// emeans_draw_chunk over chunk sums 0, 2 and 3 (total 5): a target in (0, 2] lands in chunk 1 and keeps its value,
+// one in (2, 5] lands in chunk 2 less 2; past the total (rounding), the last chunk with weight, 2, and a target of
+// infinity, which takes that chunk's last row with weight. Chunk 0, with no weight, is never the answer.
+static void test_draw_chunk(void) {
+	const double sums[3] = {0, 2, 3};
+	double t = 1e-300;
+	CHECK(emeans_draw_chunk(sums, 3, &t) == 1 && t == 1e-300, "first chunk with weight");
+	t = 2;
+	CHECK(emeans_draw_chunk(sums, 3, &t) == 1 && t == 2, "the end of chunk 1");
+	t = 2.5;
+	CHECK(emeans_draw_chunk(sums, 3, &t) == 2 && t == 0.5, "chunk 2: 2.5 - 2 = %g", t);
+	t = 6;
+	CHECK(emeans_draw_chunk(sums, 3, &t) == 2 && isinf(t), "past the total");
+	const double tail[2] = {4, 0};
+	t = 5;
+	CHECK(emeans_draw_chunk(tail, 2, &t) == 0 && isinf(t), "the last chunk with weight is not the last chunk");
+	CHECK(emeans_draw_chunks(0) == 0 && emeans_draw_chunks(64) == 1 && emeans_draw_chunks(65) == 2, "chunk count");
 }
 
 static void test_seed_blocks(void) {
@@ -1072,59 +1106,6 @@ static void test_seed_blocks(void) {
 		int64_t bad = seed_blocks_disagreements(d, (uint64_t)(5 + d));
 		CHECK(bad == 0, "d %lld: %lld min_dist values differ from a full pass", (long long)d, (long long)bad);
 	}
-	// Draws over three rows at 0, 1 and 3 in one block, after the centroid 0: weights 0, 1, 9 (total 10). A
-	// target in (0, 1] lands on row 1, one in (1, 10] on row 2; past the total (rounding), the last row
-	// with weight, 2; row 0, with weight 0, is never drawn.
-	float x[3] = {0, 1, 3}, c[1] = {0}, box[2];
-	int64_t order[3], start[2];
-	double min_dist[3], mx[1], sum[1];
-	emeans_seed_blocks sb = {x, 3, 1, order, start, min_dist, mx, sum, box, 0, NULL, NULL, 0};
-	emeans_seed_blocks_prepare(&sb);
-	CHECK(emeans_seed_blocks_update(&sb, c, 1) == 10, "total");
-	CHECK(emeans_seed_blocks_draw(&sb, 1e-300) == 1 && emeans_seed_blocks_draw(&sb, 1) == 1, "first weighted row");
-	CHECK(emeans_seed_blocks_draw(&sb, 1.5) == 2 && emeans_seed_blocks_draw(&sb, 10) == 2, "last row");
-	CHECK(emeans_seed_blocks_draw(&sb, 11) == 2, "past the total");
-}
-
-// emeans_seed_blocks_draw over many blocks: a target halfway into row q's weight, counting the rows in kd order from
-// the start, lands on row q (the original row, order[q]). Rows at the start and at the end of every block are where
-// the draw passes from one block's sum to the next. The weights are recomputed here from the two centroids, not read
-// from the blocks, and a target halfway into a weight is clear of the rounding at the boundaries. Rows with no weight
-// (on a centroid) are never the answer.
-static void test_seed_blocks_draw_across_blocks(void) {
-	enum { N = 640, D = 2 };
-	static float x[N * D], box[2 * D * N];
-	static int64_t order[N], start[N + 1];
-	static double min_dist[N], mx[N], sum[N], w[N];
-	uint64_t st = 21;
-	for (int i = 0; i < N * D; i++) {
-		x[i] = (float)lcg01(&st) * 100.0f;
-	}
-	emeans_seed_blocks sb = {x, N, D, order, start, min_dist, mx, sum, box, 0, NULL, NULL, 0};
-	emeans_seed_blocks_prepare(&sb);
-	CHECK(sb.blocks >= 10, "%lld blocks for %d rows", (long long)sb.blocks, N);
-	const float *c0 = x + 5 * D, *c1 = x + 400 * D; // two rows as centroids: their own weight is 0
-	emeans_seed_blocks_update(&sb, c0, 1);
-	emeans_seed_blocks_update(&sb, c1, 0);
-	for (int64_t q = 0; q < N; q++) {
-		const float *r = x + order[q] * D;
-		double a0 = emeans_sq_dist(r, c0, D), a1 = emeans_sq_dist(r, c1, D);
-		w[q] = a1 < a0 ? a1 : a0;
-	}
-	int64_t wrong = 0, tried = 0;
-	double before = 0; // the weight of the rows before q in kd order
-	for (int64_t b = 0, q = 0; b < sb.blocks; b++) {
-		for (; q < start[b + 1]; q++) {
-			int edge = q == start[b] || q == start[b + 1] - 1 || q % 37 == 0;
-			if (edge && w[q] > 0) {
-				wrong += emeans_seed_blocks_draw(&sb, before + 0.5 * w[q]) != order[q];
-				tried++;
-			}
-			before += w[q];
-		}
-	}
-	CHECK(wrong == 0 && tried >= 2 * sb.blocks - 2, "%lld of %lld draws landed elsewhere", (long long)wrong,
-	      (long long)tried);
 }
 
 // emeans_seed_blocks_prepare stops when asked: on a range of 65,536 rows or more before it is split (the root of 70,000
@@ -1139,19 +1120,27 @@ static void test_seed_blocks_interrupted(void) {
 	enum { N = 70000 };
 	static float x[N * 2];
 	static int64_t order[N], start[N + 1];
-	static double min_dist[N], mx[N], sum[N];
+	static double min_dist[N], mx[N];
 	static float box[2 * 2 * N];
+	static uint8_t dirty[N];
+	static int64_t touched[N];
 	uint64_t st = 9;
 	for (int i = 0; i < N * 2; i++) {
 		x[i] = (float)lcg01(&st);
 	}
-	emeans_seed_blocks big = {x, N, 2, order, start, min_dist, mx, sum, box, 0, always, NULL, 0};
+	emeans_seed_blocks big = {.x = x, .n = N, .d = 2, .order = order, .start = start, .min_dist = min_dist,
+	                          .max = mx, .box = box, .chunk_rows = 64, .dirty = dirty, .touched = touched,
+	                          .interrupted = always};
 	emeans_seed_blocks_prepare(&big);
 	CHECK(big.stopped && big.blocks == 0, "70,000 rows: stopped %d, %lld blocks", big.stopped, (long long)big.blocks);
-	emeans_seed_blocks small = {x, 100, 2, order, start, min_dist, mx, sum, box, 0, always, NULL, 0};
+	emeans_seed_blocks small = {.x = x, .n = 100, .d = 2, .order = order, .start = start, .min_dist = min_dist,
+	                          .max = mx, .box = box, .chunk_rows = 64, .dirty = dirty, .touched = touched,
+	                          .interrupted = always};
 	emeans_seed_blocks_prepare(&small);
 	CHECK(small.stopped, "100 rows: not stopped while boxing");
-	emeans_seed_blocks never = {x, 100, 2, order, start, min_dist, mx, sum, box, 0, NULL, NULL, 0};
+	emeans_seed_blocks never = {.x = x, .n = 100, .d = 2, .order = order, .start = start, .min_dist = min_dist,
+	                          .max = mx, .box = box, .chunk_rows = 64, .dirty = dirty, .touched = touched,
+	                          .interrupted = NULL};
 	emeans_seed_blocks_prepare(&never);
 	CHECK(!never.stopped && never.blocks == 2, "no callback: %lld blocks", (long long)never.blocks);
 	// The fit on blocks (d = 2, k = 128 >= SEED_BLOCKS_MIN_K) returns EMEANS_INTERRUPTED: 1,000 rows (fit_result
@@ -1645,6 +1634,10 @@ static void test_external_matches_fit(void) {
 	check_external(x, N, D, 4, &p, "one and a half");
 	p.nepochs = 2;
 	check_external(x, 1, D, 1, &p, "one row");
+	// Points: emeans_fit seeds d <= 3 at k >= SEED_BLOCKS_MIN_K (128) on blocks of a kd order, the external fit with
+	// the full pass; the blocks keep min_dist by row and draw from it in row order, so the seeds are the same.
+	check_external(x, N * D / 2, 2, 128, &p, "points, d = 2, k = 128 (seeding on blocks)");
+	check_external(x, N * D / 3, 3, 200, &p, "points, d = 3, k = 200 (seeding on blocks)");
 	// Few distinct rows, and zeros of both signs, which compare equal: the merges must keep the source's order. The
 	// draws fall back to uniform ones once every row lies on a centroid (k is above the 2 distinct rows), and without
 	// revival the centroids that get no rows stay the rows drawn, signs of zero included.
@@ -2033,10 +2026,10 @@ int main(void) {
 	test_kd_order();
 	test_kd_order_v();
 	test_kdtree_nearest();
+	test_draw_chunk();
 	test_seed_blocks();
 	test_kmeans_plus_plus_blocks();
 	test_kmeans_plus_plus_wide();
-	test_seed_blocks_draw_across_blocks();
 	test_seed_blocks_interrupted();
 	test_normalize();
 	test_fit_spherical();

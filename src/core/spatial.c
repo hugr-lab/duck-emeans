@@ -297,52 +297,31 @@ static double box_sq_dist(const emeans_seed_blocks *sb, int64_t b, const float *
 	return sum;
 }
 
-static void refresh_block(emeans_seed_blocks *sb, int64_t b, const float *c, int first) {
-	double mx = 0, sum = 0;
-	for (int64_t q = sb->start[b]; q < sb->start[b + 1]; q++) {
-		double d = emeans_sq_dist(sb->x + sb->order[q] * sb->d, c, sb->d);
-		sb->min_dist[q] = first || d < sb->min_dist[q] ? d : sb->min_dist[q];
-		mx = fmax(mx, sb->min_dist[q]);
-		sum += sb->min_dist[q];
+static void touch_chunk(emeans_seed_blocks *sb, int64_t chunk) {
+	if (!sb->dirty[chunk]) {
+		sb->dirty[chunk] = 1;
+		sb->touched[sb->n_touched++] = chunk;
 	}
-	sb->max[b] = mx;
-	sb->sum[b] = sum;
 }
 
-double emeans_seed_blocks_update(emeans_seed_blocks *sb, const float *c, int first) {
-	double total = 0;
+static void refresh_block(emeans_seed_blocks *sb, int64_t b, const float *c, int first) {
+	double mx = 0;
+	for (int64_t q = sb->start[b]; q < sb->start[b + 1]; q++) {
+		int64_t i = sb->order[q];
+		double d = emeans_sq_dist(sb->x + i * sb->d, c, sb->d);
+		if (first || d < sb->min_dist[i]) {
+			sb->min_dist[i] = d;
+			touch_chunk(sb, i / sb->chunk_rows);
+		}
+		mx = fmax(mx, sb->min_dist[i]);
+	}
+	sb->max[b] = mx;
+}
+
+void emeans_seed_blocks_update(emeans_seed_blocks *sb, const float *c, int first) {
 	for (int64_t b = 0; b < sb->blocks; b++) {
 		if (first || box_sq_dist(sb, b, c) * (1.0 - EMEANS_BOUND_MARGIN) < sb->max[b]) {
 			refresh_block(sb, b, c, first);
 		}
-		total += sb->sum[b];
 	}
-	return total;
-}
-
-// The row of block b (which has weight) the remaining target lands on; its last row with weight if
-// rounding runs past it.
-static int64_t row_in_block(const emeans_seed_blocks *sb, int64_t b, double target) {
-	int64_t last = sb->start[b];
-	for (int64_t q = sb->start[b]; q < sb->start[b + 1]; q++) {
-		double w = sb->min_dist[q];
-		last = w > 0 ? q : last;
-		target -= w;
-		if (target <= 0 && w > 0) {
-			return sb->order[q];
-		}
-	}
-	return sb->order[last];
-}
-
-int64_t emeans_seed_blocks_draw(const emeans_seed_blocks *sb, double target) {
-	int64_t last = 0;
-	for (int64_t b = 0; b < sb->blocks; b++) {
-		last = sb->sum[b] > 0 ? b : last;
-		if (target <= sb->sum[b] && sb->sum[b] > 0) {
-			return row_in_block(sb, b, target);
-		}
-		target -= sb->sum[b];
-	}
-	return row_in_block(sb, last, INFINITY);
 }

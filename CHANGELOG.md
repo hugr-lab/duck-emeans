@@ -12,10 +12,14 @@
   in SWEREF99 TM at k = 1024, 145× on the sphere.
 - k-means++ on points (`emeans_agg`, `emeans_cluster_id`) at k >= 128 revisits only the blocks of rows a new
   centroid can change: the rows are put in kd order in blocks of 64 with bounding boxes, and each row's distance to
-  its nearest seed is exactly what the full pass gave. `emeans_agg` at k = 4096 on the same data: 4.3 s, was 14.7 s.
-  Below k = 128 the full pass is faster and is kept. On the blocks the draw walks the rows in kd order, so for d <= 3
-  and k >= 128 a given seed now picks other start centroids than 0.1.1 did (with the same distribution); results
-  stay the same for the same seed on any thread count.
+  its nearest seed is exactly what the full pass gave. Below k = 128 the full pass is kept.
+- k-means++ draws walk the rows in chunks of 64: the total weight is the chunks' sums added in order, so a fit
+  recomputes only the sums of chunks whose rows changed, and no step runs over all rows on one thread. Every
+  k-means++ start therefore picks other start centroids than 0.1.1 did for the same seed (with the same
+  distribution); results stay the same for the same seed on any thread count, and `emeans_agg` gives the same
+  result when it works from disk as in memory. `emeans_agg` over 1M planar points, one pass: at k = 4096 8.4 s with the
+  full pass in row order (as on main before this change), 1.35 s now (4.1 s for the full pass alone); at k = 1024
+  2.7 s and 1.17 s.
 - Fixed memory that stayed allocated until the database closed when `emeans_agg` failed over a moving window frame
   (0.1.1 has it too): DuckDB does not destroy the frame states after an error, so the points' memory now belongs
   to the query and goes back when it ends.

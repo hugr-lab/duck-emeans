@@ -58,17 +58,25 @@ int64_t emeans_kdtree_nearest(const emeans_kdtree *t, const double *q);
 // k-means++ over points in blocks. The rows are put in kd order and cut into blocks of at most 64 with
 // their bounding boxes. A centroid lowers min_dist only for rows nearer to it than to every earlier one, so
 // a block whose box is farther from it (less EMEANS_BOUND_MARGIN) than the block's largest min_dist is left
-// as it is: every min_dist stays exactly what a pass over all rows with emeans_sq_dist gives. The caller
-// provides the arrays (n rows, room blocks from emeans_seed_blocks_room) and x, n, d.
+// as it is: every min_dist stays exactly what a pass over all rows with emeans_sq_dist gives. min_dist is
+// kept by row, not in kd order, so the caller sums and draws from it in row order as the full pass does, and
+// the seeds are the full pass's to the bit. The caller provides the arrays (n rows, room blocks from
+// emeans_seed_blocks_room) and x, n, d.
 typedef struct {
 	const float *x;   // n x d
 	int64_t n, d;
 	int64_t *order;   // the rows in kd order, n
 	int64_t *start;   // block b is order[start[b], start[b + 1]), room + 1
-	double *min_dist; // squared distance to the nearest centroid so far, n, in kd order
+	double *min_dist; // squared distance to the nearest centroid so far, n, by row
 	double *max;      // the largest min_dist of each block, room
-	double *sum;      // the sum of min_dist over each block, room
 	float *box;       // each block's box: d lows, then d highs, 2 d room
+	// The chunks of chunk_rows consecutive rows in which a min_dist changed: dirty flags a chunk (zeroed, one per
+	// chunk) and touched lists them, n_touched of them. The caller recomputes those chunks' sums, clears their flags
+	// and n_touched.
+	int64_t chunk_rows;
+	uint8_t *dirty;
+	int64_t *touched;
+	int64_t n_touched;
 	int64_t blocks;   // set by emeans_seed_blocks_prepare
 	// Asked while the rows are put in order and boxed (NULL: never); when it says so, prepare stops early and sets
 	// stopped, and the blocks must not be used.
@@ -80,10 +88,6 @@ typedef struct {
 int64_t emeans_seed_blocks_room(int64_t n);
 void emeans_seed_blocks_prepare(emeans_seed_blocks *sb);
 
-// Lowers min_dist with centroid c (first: sets it) and returns the total, the block sums added in order.
-double emeans_seed_blocks_update(emeans_seed_blocks *sb, const float *c, int first);
-
-// The row a draw with 0 < target <= total lands on, walking the blocks by their sums and then the rows of
-// one block in kd order; only rows with weight are returned. If rounding runs past the end, a row of the
-// last block with weight.
-int64_t emeans_seed_blocks_draw(const emeans_seed_blocks *sb, double target);
+// Lowers min_dist with centroid c (first: sets it), in the blocks it can change, and adds the chunks of the rows
+// whose min_dist changed to touched.
+void emeans_seed_blocks_update(emeans_seed_blocks *sb, const float *c, int first);
