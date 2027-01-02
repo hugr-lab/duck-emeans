@@ -94,6 +94,21 @@ SELECT count(*), count(*) FILTER (WHERE m.r = e.r) FROM frames_memory m JOIN fra
 ----
 800	800
 
+# 1.5 passes: a short one first, then all rows.
+statement ok
+CREATE TABLE one_and_a_half AS SELECT emeans_agg(v, 12, 1.5) AS r FROM pts;
+
+statement ok
+RESET debug_force_external;
+
+query I
+SELECT r = (SELECT emeans_agg(v, 12, 1.5) FROM pts) FROM one_and_a_half;
+----
+true
+
+statement ok
+SET debug_force_external = true;
+
 # Errors come through this path too.
 statement error
 SELECT emeans_agg(v, 70000) FROM pts;
