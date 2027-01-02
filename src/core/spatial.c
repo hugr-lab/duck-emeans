@@ -37,12 +37,24 @@ static double median3(double a, double b, double c) {
 	return fmax(fmin(a, b), fmin(fmax(a, b), c));
 }
 
+// A position in [lo, hi) from a hash of the range (SplitMix64's finalizer): the same range gives the same
+// position, so the tree does not depend on anything but the points.
+static int64_t pivot_at(int64_t lo, int64_t hi, uint64_t salt) {
+	uint64_t z = ((uint64_t)lo * 0x9E3779B97F4A7C15u) ^ ((uint64_t)hi + salt * 0xBF58476D1CE4E5B9u);
+	z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u;
+	z = (z ^ (z >> 27)) * 0x94D049BB133111EBu;
+	z ^= z >> 31;
+	return lo + (int64_t)(z % (uint64_t)(hi - lo));
+}
+
 // Moves the nth smallest coordinate along axis to idx[nth], smaller ones before it and larger ones after
 // it. Three-way partitions, so many equal coordinates (repeated points) cost no more than distinct ones.
+// The pivot is the median of three elements at hashed positions: the first, middle and last elements are
+// the largest in every round on points along a V or a parabola, and the selection would be quadratic.
 static void select_nth(emeans_coords c, int64_t axis, int64_t *idx, int64_t lo, int64_t hi, int64_t nth) {
 	while (hi - lo > 1) {
-		double p = median3(coord(c, idx[lo], axis), coord(c, idx[lo + (hi - lo) / 2], axis),
-		                   coord(c, idx[hi - 1], axis));
+		double p = median3(coord(c, idx[pivot_at(lo, hi, 1)], axis), coord(c, idx[pivot_at(lo, hi, 2)], axis),
+		                   coord(c, idx[pivot_at(lo, hi, 3)], axis));
 		int64_t lt = lo, i = lo, gt = hi;
 		while (i < gt) {
 			double v = coord(c, idx[i], axis);

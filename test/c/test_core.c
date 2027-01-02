@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int failures = 0;
 
@@ -940,6 +941,39 @@ static void test_kd_order(void) {
 	CHECK(emeans_kd_max_leaves(64, LEAF) == 1 && emeans_kd_max_leaves(1000, LEAF) == 31, "leaf bound");
 }
 
+// Points along a steep V, in the order of x: y = 4 |x - 0.5| spreads over [0, 2] against x's [0, 1), so the root
+// splits on y. The first and last points of a range are the highest and the middle one the lowest, so a median of
+// those three is the maximum in every round, and the selection was quadratic: 4.8 s for 200,000 points on a
+// release build. With hashed positions it takes milliseconds; 2 s of CPU leaves room for the sanitizers.
+static void test_kd_order_v(void) {
+	enum { N = 200000, D = 2, LEAF = 64 };
+	double *x = malloc(sizeof(double) * N * D);
+	int64_t *idx = malloc(sizeof(int64_t) * N);
+	int64_t nodes = emeans_kd_nodes(N, LEAF);
+	int8_t *axis = malloc((size_t)nodes + 1);
+	double *split = malloc(sizeof(double) * (size_t)(nodes + 1));
+	for (int i = 0; i < N; i++) {
+		x[i * D] = (double)i / N;
+		x[i * D + 1] = 4.0 * fabs((double)i / N - 0.5);
+		idx[i] = i;
+	}
+	clock_t start = clock();
+	emeans_kd_order((emeans_coords) {NULL, x, D}, idx, N, LEAF, axis, split, NULL);
+	double cpu = (double)(clock() - start) / CLOCKS_PER_SEC;
+	CHECK(cpu < 2.0, "kd order of %d points on a V took %.2f s of CPU", N, cpu);
+	// The root splits at the median along y: no point of the first half above the split, none of the second below.
+	int bad = axis[1] != 1;
+	for (int i = 0; i < N; i++) {
+		double y = x[idx[i] * D + 1];
+		bad += i < N / 2 ? y > split[1] : y < split[1];
+	}
+	CHECK(bad == 0, "root split on axis %d: %d points on the wrong side", axis[1], bad);
+	free(x);
+	free(idx);
+	free(axis);
+	free(split);
+}
+
 static int64_t brute_nearest(const double *c, int64_t k, int64_t d, const double *q) {
 	int64_t best = 0;
 	double best_d = INFINITY;
@@ -1710,6 +1744,7 @@ int main(void) {
 	test_sq_dist_gather();
 	test_kmeans_plus_plus_threads();
 	test_kd_order();
+	test_kd_order_v();
 	test_kdtree_nearest();
 	test_seed_blocks();
 	test_kmeans_plus_plus_blocks();
